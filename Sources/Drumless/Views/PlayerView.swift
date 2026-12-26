@@ -1,0 +1,414 @@
+import DrumlessCore
+import SwiftUI
+
+@MainActor
+struct PlayerView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        FillScroll {
+            content.padding(18)
+        }
+    }
+
+    private var content: some View {
+        VStack(spacing: 14) {
+            HeaderView()
+            if let info = model.infoMessage {
+                InfoBanner(text: info) { model.infoMessage = nil }
+            }
+            if model.mode == .live {
+                LiveStripView()
+                    .frame(height: 120)
+            } else {
+                WaveformView()
+                    .frame(height: 150)
+            }
+            TransportView()
+            HStack(alignment: .top, spacing: 12) {
+                MixPanel().frame(minWidth: 230, maxWidth: 300)
+                MetronomePanel().frame(minWidth: 380)
+                if model.mode == .live {
+                    LivePanel().frame(minWidth: 260, maxWidth: 330)
+                } else {
+                    PracticePanel().frame(minWidth: 260, maxWidth: 330)
+                }
+            }
+            .frame(maxHeight: .infinity)
+        }
+    }
+}
+
+@MainActor
+struct InfoBanner: View {
+    let text: String
+    let dismiss: () -> Void
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "info.circle.fill").foregroundStyle(Theme.accent)
+            Text(text).font(.callout).lineLimit(3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: dismiss) { Image(systemName: "xmark") }.buttonStyle(.plain).foregroundStyle(.secondary)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Theme.accent.opacity(0.12)))
+    }
+}
+
+@MainActor
+struct HeaderView: View {
+    @EnvironmentObject var model: AppModel
+    private var badgeText: String { model.mode == .live ? "LIVE · drums removed in real time" : "DRUMLESS" }
+    var body: some View {
+        HStack(spacing: 16) {
+            ArtworkView(image: model.artwork, size: 84)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(model.title).font(.system(size: 24, weight: .bold)).lineLimit(1)
+                if !model.artist.isEmpty { Text(model.artist).font(.title3).foregroundStyle(.secondary).lineLimit(1) }
+                HStack(spacing: 8) {
+                    Badge(text: badgeText, color: model.mode == .live ? Theme.accent : Color.green)
+                    Text(model.sourceDescription).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer()
+            BigTempoView()
+        }
+    }
+}
+
+@MainActor
+struct Badge: View {
+    let text: String
+    let color: Color
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10, weight: .bold))
+            .padding(.horizontal, 7).padding(.vertical, 3)
+            .background(Capsule().fill(color.opacity(0.2)))
+            .foregroundStyle(color)
+    }
+}
+
+@MainActor
+struct BigTempoView: View {
+    @EnvironmentObject var model: AppModel
+    private var tempoCaption: String {
+        if model.metronome.mode == .steady { return "BPM · steady" }
+        if model.mode == .live {
+            let st = model.liveStatus
+            if st.fromCache { return "BPM · saved for this song" }
+            return st.final ? "BPM · locked" : "BPM · settling"
+        }
+        return "BPM · follows the song"
+    }
+    private var tempoString: String {
+        guard let bpm = model.displayBPM else { return "" }
+        if model.mode == .live, !model.liveStatus.final, model.metronome.mode != .steady { return String(format: "≈%.0f", bpm) }
+        return String(format: "%.1f", bpm)
+    }
+    private var emptyCaption: String { model.mode == .live ? "detecting tempo…" : "BPM" }
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            if model.displayBPM != nil {
+                Text(tempoString)
+                    .font(.system(size: 44, weight: .heavy, design: .rounded).monospacedDigit())
+                    .foregroundStyle(model.clickEnabled ? Theme.accent : .secondary)
+                Text(tempoCaption)
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("— —").font(.system(size: 44, weight: .heavy, design: .rounded)).foregroundStyle(.secondary)
+                Text(emptyCaption).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+@MainActor
+struct TransportView: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        HStack(spacing: 14) {
+            Text(formatTime(model.position)).font(.system(size: 13).monospacedDigit()).foregroundStyle(.secondary).frame(width: 46, alignment: .trailing)
+            Button { model.restart() } label: { Image(systemName: "backward.end.fill") }
+                .buttonStyle(.plain).font(.system(size: 18)).help("Restart (⌘R)")
+            Button { model.skip(-5) } label: { Image(systemName: "gobackward.5") }
+                .buttonStyle(.plain).font(.system(size: 18)).help("Back 5 s (←)")
+            Button { model.togglePlay() } label: {
+                Image(systemName: model.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                    .font(.system(size: 46))
+                    .foregroundStyle(Theme.accent)
+            }
+            .buttonStyle(.plain)
+            .help("Play / Pause (Space)")
+            Button { model.skip(5) } label: { Image(systemName: "goforward.5") }
+                .buttonStyle(.plain).font(.system(size: 18)).help("Forward 5 s (→)")
+            Text(formatTime(model.duration)).font(.system(size: 13).monospacedDigit()).foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
+            Spacer()
+            Toggle(isOn: $model.countIn) { Label("Count-in", systemImage: "4.circle") }
+                .toggleStyle(.button)
+                .help("Play one bar of clicks before the music starts")
+                .disabled(model.mode == .live)
+            Toggle(isOn: $model.clickEnabled) { Label("Click", systemImage: "metronome") }
+                .toggleStyle(.button)
+                .help("Metronome on/off (M)")
+        }
+    }
+}
+
+@MainActor
+struct MixPanel: View {
+    @EnvironmentObject var model: AppModel
+    private var drumLabel: String { model.drumVolume < 0.005 ? "removed" : "\(Int(model.drumVolume * 100)) %" }
+    var body: some View {
+        Panel(title: "Mix", systemImage: "slider.vertical.3") {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Original drums")
+                    Spacer()
+                    Text(drumLabel)
+                        .foregroundStyle(model.drumVolume < 0.005 ? Color.green : Theme.accent)
+                        .monospacedDigit()
+                }
+                .font(.callout)
+                Slider(value: $model.drumVolume, in: 0...1).tint(Theme.accent)
+                HStack(spacing: 6) {
+                    Button("None") { model.drumVolume = 0 }
+                    Button("Ghost") { model.drumVolume = 0.2 }
+                    Button("Full") { model.drumVolume = 1 }
+                }
+                .controlSize(.small)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Band")
+                    Spacer()
+                    Text("\(Int(model.musicVolume * 100)) %").monospacedDigit().foregroundStyle(.secondary)
+                }
+                .font(.callout)
+                Slider(value: $model.musicVolume, in: 0...1.5).tint(Theme.music)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Click")
+                    Spacer()
+                    Text("\(Int(model.clickVolume * 100)) %").monospacedDigit().foregroundStyle(.secondary)
+                }
+                .font(.callout)
+                Slider(value: $model.clickVolume, in: 0...1.5).tint(.green)
+            }
+        }
+    }
+}
+
+@MainActor
+struct MetronomePanel: View {
+    @EnvironmentObject var model: AppModel
+    @StateObject private var bpmText = LocalState("")
+
+    private func submitBPM() {
+        model.setManualBPM(Double(bpmText.value.replacingOccurrences(of: ",", with: ".")))
+        bpmText.value = ""
+    }
+
+    var body: some View {
+        Panel(title: "Metronome", systemImage: "metronome") {
+            HStack(spacing: 8) {
+                Button("½×") { model.halfTime() }.help("Half time")
+                Button("2×") { model.doubleTime() }.help("Double time")
+                Button { model.tapTempo() } label: { Label("Tap", systemImage: "hand.tap") }.help("Tap the tempo (T)")
+                TextField("BPM", text: $bpmText.value)
+                    .frame(width: 58)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { submitBPM() }
+                    .help("Type a tempo and press Return")
+                Button { model.resetTempo() } label: { Image(systemName: "arrow.counterclockwise") }.help("Back to the detected tempo")
+                Spacer()
+            }
+            Picker("", selection: $model.metronome.mode) {
+                Text("Follow the song").tag(MetronomeSettings.Mode.followSong)
+                Text("Steady tempo").tag(MetronomeSettings.Mode.steady)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .help("Follow: the click locks to the song's tempo and stays on its beat, gently following a band that drifts. Steady: a perfectly even grid at the tempo shown.")
+            HStack(spacing: 10) {
+                Picker("Beats/bar", selection: $model.metronome.beatsPerBar) {
+                    ForEach(1...12, id: \.self) { Text("\($0)").tag($0) }
+                }
+                .frame(width: 130)
+                Picker("Clicks", selection: $model.metronome.subdivision) {
+                    Text("♩ beats").tag(1)
+                    Text("♪ 8ths").tag(2)
+                    Text("3 triplets").tag(3)
+                    Text("♬ 16ths").tag(4)
+                }
+                .frame(width: 150)
+                Picker("Sound", selection: $model.metronome.sound) {
+                    ForEach(ClickSound.allCases) { Text($0.label).tag($0) }
+                }
+                .frame(width: 160)
+            }
+            .controlSize(.small)
+            HStack(spacing: 8) {
+                Toggle("Accent beat 1", isOn: $model.metronome.accentDownbeat).toggleStyle(.checkbox)
+                Button("Beat 1 here") { model.setDownbeatHere() }.help("Make the beat nearest the playhead the first beat of the bar")
+                Button("Shift 1") { model.shiftDownbeat() }.help("Move beat 1 to the next beat")
+                Spacer()
+            }
+            .controlSize(.small)
+            HStack(spacing: 6) {
+                Text("Click timing").font(.callout)
+                Button("−10 ms") { model.nudge(ms: -10) }
+                Text(String(format: "%+.0f ms", model.metronome.offsetMs)).monospacedDigit().frame(width: 56)
+                Button("+10 ms") { model.nudge(ms: 10) }
+                Spacer()
+            }
+            .controlSize(.small)
+        }
+    }
+}
+
+@MainActor
+struct PracticePanel: View {
+    @EnvironmentObject var model: AppModel
+    private var speedLabel: String { "\(Int((model.speed * 100).rounded())) %" }
+    private var loopALabel: String { "A " + (model.loopA.map(formatTime) ?? "–") }
+    private var loopBLabel: String { "B " + (model.loopB.map(formatTime) ?? "–") }
+    var body: some View {
+        Panel(title: "Practice", systemImage: "figure.mind.and.body") {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Speed")
+                    Spacer()
+                    Text(speedLabel).monospacedDigit().foregroundStyle(model.speed == 1 ? Color.secondary : Theme.accent)
+                    Button { model.speed = 1 } label: { Image(systemName: "arrow.counterclockwise") }.buttonStyle(.plain).disabled(model.speed == 1)
+                }
+                .font(.callout)
+                Slider(value: $model.speed, in: 0.5...1.25, step: 0.05)
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Loop").font(.callout)
+                    Spacer()
+                    Toggle("", isOn: $model.loopEnabled).toggleStyle(.switch).labelsHidden().disabled(model.loopA == nil || model.loopB == nil)
+                }
+                HStack(spacing: 6) {
+                    Button(loopALabel) { model.setLoopA() }.help("Set loop start at the playhead ([)")
+                    Button(loopBLabel) { model.setLoopB() }.help("Set loop end at the playhead (])")
+                    Button { model.clearLoop() } label: { Image(systemName: "xmark") }.help("Clear loop")
+                }
+                .controlSize(.small)
+                HStack(spacing: 6) {
+                    Text("Loop bars:").font(.caption).foregroundStyle(.secondary)
+                    ForEach([1, 2, 4, 8], id: \.self) { n in Button("\(n)") { model.loopBars(n) } }
+                }
+                .controlSize(.small)
+                Toggle("Snap loop points to beats", isOn: $model.snapLoopToBeats).toggleStyle(.checkbox).controlSize(.small)
+            }
+            Menu {
+                Button("Drumless track (WAV)…") { model.export(.drumless) }
+                Button("Drums only (WAV)…") { model.export(.drums) }
+                Button("Practice mix with click (WAV)…") { model.export(.practiceMix) }
+            } label: {
+                Label("Export", systemImage: "square.and.arrow.up")
+            }
+            .disabled(!model.canExport)
+            .frame(maxWidth: 160)
+        }
+    }
+}
+
+@MainActor
+struct LivePanel: View {
+    @EnvironmentObject var model: AppModel
+    static func tempoText(_ st: LiveStatus) -> String {
+        guard let b = st.bpm, st.locked else { return "listening…" }
+        if st.fromCache { return String(format: "%.1f BPM · saved", b) }
+        if st.final { return String(format: "%.1f BPM · locked", b) }
+        return String(format: "≈%.0f BPM · settling", b)
+    }
+    private var explanation: String {
+        if model.liveFinished { return "Song finished. Press Play or Restart to hear it again." }
+        return "Music is muted while Drumless plays the drumless version about a second behind it."
+    }
+    var body: some View {
+        Panel(title: "Live mode", systemImage: "dot.radiowaves.left.and.right") {
+            let st = model.liveStatus
+            VStack(alignment: .leading, spacing: 6) {
+                Text(explanation)
+                    .font(.callout).foregroundStyle(.secondary).lineLimit(3)
+                LevelMeter(level: model.liveFinished ? 0 : st.inputLevel)
+                Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
+                    StatRow(label: "Tempo", value: LivePanel.tempoText(st))
+                    StatRow(label: "Beats tracked", value: String(st.beats))
+                    StatRow(label: "Delay", value: String(format: "%.1f s", max(0, st.streamSeconds - st.playedSeconds)))
+                    if st.inferenceSeconds > 0 {
+                        StatRow(label: "Model time", value: String(format: "%.0f ms per step", st.inferenceSeconds * 1000))
+                    }
+                    if st.underruns > 0 {
+                        StatRow(label: "Dropouts", value: String(st.underruns))
+                    }
+                }
+                .font(.callout.monospacedDigit())
+                if !model.liveSourceLabel.isEmpty {
+                    Text("Listening to \(model.liveSourceLabel)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if let e = st.error { Text(e).font(.caption).foregroundStyle(.red).lineLimit(3) }
+                Picker("Drum removal", selection: $model.liveStrength) {
+                    ForEach(LiveStrength.allCases) { s in Text(s.label).tag(s.value) }
+                }
+                .pickerStyle(.segmented)
+                .help("How hard drums are pushed down. Stronger removes more drum bleed, at some cost to cymbal-heavy instruments.")
+            }
+            Spacer(minLength: 0)
+            HStack {
+                Button("Restart song") { model.restart() }
+                Button("Stop") { model.stopAndDeselect() }
+            }
+            Text("Tip: songs downloaded as files on your Mac get speed control, looping and export.")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(3)
+        }
+    }
+}
+
+@MainActor
+struct StatRow: View {
+    let label: String
+    let value: String
+    var body: some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            Text(value)
+        }
+    }
+}
+
+@MainActor
+struct LevelMeter: View {
+    let level: Double
+    var body: some View {
+        GeometryReader { geo in
+            let db = level > 0 ? 20 * log10(level) : -80
+            let frac = CGFloat(min(1, max(0, (db + 60) / 60)))
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color(white: 1, opacity: 0.08))
+                Capsule().fill(LinearGradient(colors: [.green, .yellow, Theme.accent], startPoint: .leading, endPoint: .trailing))
+                    .frame(width: max(2, geo.size.width * frac))
+            }
+        }
+        .frame(height: 6)
+        .help("Level of the audio captured from Music")
+    }
+}
+
+/// Live drum removal strengths (exponent of the drumless gain).
+enum LiveStrength: CaseIterable, Identifiable {
+    case normal, strong, max
+    var id: Self { self }
+    var value: Double {
+        switch self { case .normal: return 1.0; case .strong: return 1.5; case .max: return 2.4 }
+    }
+    var label: String {
+        switch self { case .normal: return "Normal"; case .strong: return "Strong"; case .max: return "Max" }
+    }
+}
