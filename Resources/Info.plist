@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Drumless</string>
+	<key>CFBundleExecutable</key>
+	<string>Drumless</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>app.drumless.Drumless</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Drumless</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.music</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.4</string>
+	<key>LSArchitecturePriority</key>
+	<array>
+		<string>arm64</string>
+	</array>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>NSAppleMusicUsageDescription</key>
+	<string>Drumless reads your Music library so you can pick songs to practice drums along to.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Drumless asks the Music app to play the song you picked, so it can remove the drums live.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Drumless listens to the Music app's audio to remove the drums in real time (Live mode). Nothing is recorded or saved.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Drum separation model: Deezer Spleeter (MIT License).</string>
+</dict>
+</plist>
