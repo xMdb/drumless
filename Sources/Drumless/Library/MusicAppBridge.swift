@@ -28,18 +28,79 @@ enum MusicScriptError: LocalizedError {
     }
 }
 
-/// Talks to the Music app with AppleScript (Apple Events). Must be used on the main thread.
-@MainActor
-final class MusicAppBridge {
+/// What a poll of the Music app found.
+enum MusicPoll: Sendable {
+    case notRunning
+    /// Music answered: nothing is loaded (player state "stopped").
+    case stopped
+    case track(NowPlaying)
+    /// The poll itself failed (Music busy, timed out, not allowed): says nothing about the song.
+    case failed(String)
+}
+
+/// Talks to the Music app with AppleScript (Apple Events).
+///
+/// Apple Events to Music can take a long time when Music is busy (loading a stream, drawing
+/// artwork), so every script runs on one serial background queue, never on the main thread: the
+/// UI can't freeze, and taps and clicks keep their timing. Scripts are compiled once and cached.
+/// Call the synchronous methods only through `perform` / `send`.
+final class MusicAppBridge: @unchecked Sendable {
     static let shared = MusicAppBridge()
     static let bundleID = "com.apple.Music"
+    private let queue = DispatchQueue(label: "Drumless.Music.AppleScript", qos: .userInitiated)
+    private var compiled: [String: NSAppleScript] = [:]     // queue only
 
     var isRunning: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).isEmpty }
     var processID: pid_t? { NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).first?.processIdentifier }
 
+    /// Run Music commands in order, off the main thread, and wait for the result.
+    func perform<T>(_ body: @escaping (MusicAppBridge) throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<T, Error>) in
+            queue.async {
+                do { c.resume(returning: try body(self)) } catch { c.resume(throwing: error) }
+            }
+        }
+    }
+
+    /// Run Music commands in order, off the main thread, without waiting (errors are ignored).
+    func send(_ body: @escaping (MusicAppBridge) throws -> Void) {
+        queue.async { try? body(self) }
+    }
+
+    /// Poll what Music is playing (never throws; a failed poll is reported as such).
+    func poll() async -> MusicPoll {
+        (try? await perform { b -> MusicPoll in
+            guard b.isRunning else { return .notRunning }
+            do {
+                if let np = try b.nowPlaying() { return .track(np) }
+                return .stopped
+            } catch {
+                return .failed(error.localizedDescription)
+            }
+        }) ?? .failed("cancelled")
+    }
+
+    /// Persistent IDs are hexadecimal; anything else is refused before it reaches a script.
+    static func isValidPersistentID(_ s: String) -> Bool {
+        !s.isEmpty && s.count <= 32 && s.unicodeScalars.allSatisfy { CharacterSet(charactersIn: "0123456789abcdefABCDEF").contains($0) }
+    }
+
     @discardableResult
     func run(_ source: String) throws -> NSAppleEventDescriptor {
-        guard let script = NSAppleScript(source: source) else { throw MusicScriptError.failed("Could not build AppleScript") }
+        dispatchPrecondition(condition: .onQueue(queue))
+        let script: NSAppleScript
+        if let c = compiled[source] {
+            script = c
+        } else {
+            guard let s = NSAppleScript(source: source) else { throw MusicScriptError.failed("Could not build AppleScript") }
+            var cerr: NSDictionary?
+            if !s.compileAndReturnError(&cerr) {
+                throw MusicScriptError.failed((cerr?[NSAppleScript.errorMessage] as? String) ?? "AppleScript didn't compile")
+            }
+            if compiled.count > 64 { compiled.removeAll() }
+            compiled[source] = s
+            script = s
+        }
         var err: NSDictionary?
         let result = script.executeAndReturnError(&err)
         if let err = err {
@@ -69,6 +130,7 @@ final class MusicAppBridge {
     /// Plays one track and stops at its end (so Music doesn't move on while Drumless is still
     /// playing the last few seconds of it).
     func play(persistentID: String) throws {
+        guard Self.isValidPersistentID(persistentID) else { throw MusicScriptError.failed("Not a Music track ID") }
         do {
             try run("""
             tell application "Music"
@@ -93,8 +155,8 @@ final class MusicAppBridge {
         end tell
         """)
     }
-    func pause() throws { try run("tell application \"Music\" to pause") }
-    func resume() throws { try run("tell application \"Music\" to play") }
+    func pause() throws { try run("with timeout of 4 seconds\ntell application \"Music\" to pause\nend timeout") }
+    func resume() throws { try run("with timeout of 4 seconds\ntell application \"Music\" to play\nend timeout") }
     func setPosition(_ seconds: Double) throws {
         try run("tell application \"Music\" to set player position to \(String(format: "%.3f", max(0, seconds)))")
     }
@@ -106,6 +168,7 @@ final class MusicAppBridge {
     func nowPlaying() throws -> NowPlaying? {
         guard isRunning else { return nil }
         let d = try run("""
+        with timeout of 4 seconds
         tell application "Music"
             if player state is stopped then return {}
             set t to current track
@@ -123,6 +186,7 @@ final class MusicAppBridge {
             end try
             return {pid, name of t, artist of t, album of t, duration of t, loc, k, player state as string, player position}
         end tell
+        end timeout
         """)
         guard d.numberOfItems >= 9 else { return nil }
         func s(_ i: Int) -> String { d.atIndex(i)?.stringValue ?? "" }

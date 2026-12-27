@@ -64,8 +64,8 @@ enum MusicLibraryLoader {
             }
         }
         if case .success(let tracks) = viaFramework, !tracks.isEmpty { return tracks }
-        // Fallback: AppleScript (must run on the main thread).
-        let scripted = try await MainActor.run { try MusicAppBridge.shared.fetchLibrary() }
+        // Fallback: AppleScript (on the Music queue, off the main thread).
+        let scripted = try await MusicAppBridge.shared.perform { try $0.fetchLibrary() }
         if !scripted.isEmpty { return scripted }
         if case .failure(let e) = viaFramework { throw e }
         return []
