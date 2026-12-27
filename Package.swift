@@ -46,6 +46,7 @@ targets.append(
             .linkedFramework("AudioToolbox"),
             .linkedFramework("Accelerate"),
             .linkedFramework("AppKit"),
+            .linkedFramework("CoreMIDI"),
         ]
     )
 )

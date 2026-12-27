@@ -40,9 +40,7 @@ final class CoreMLDrumModel: DrumMaskPredictor, @unchecked Sendable {
         let fm = FileManager.default
         if let pre = Bundle.main.url(forResource: "DrumSeparator", withExtension: "mlmodelc") { return pre }
         guard let pkg = Bundle.main.url(forResource: "DrumSeparator", withExtension: "mlpackage") else { throw ModelError.missing }
-        let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-            .appendingPathComponent("Drumless/Models", isDirectory: true)
-        try fm.createDirectory(at: support, withIntermediateDirectories: true)
+        let support = AppPaths.support("Models")
         // key the cache on the package's weight file size + date so a rebuilt model recompiles
         let weights = pkg.appendingPathComponent("Data/com.apple.CoreML/weights/weight.bin")
         let attrs = try? fm.attributesOfItem(atPath: weights.path)
@@ -79,12 +77,21 @@ final class CoreMLDrumModel: DrumMaskPredictor, @unchecked Sendable {
         inferenceSeconds = best
     }
 
-    /// The live engine layout this Mac can sustain: a model window every 0.37 s needs inference well
-    /// under that; slower setups (CPU only) get longer steps (more latency).
-    var liveLayout: LiveEngine.Layout {
-        if inferenceSeconds < 0.12 { return .lowLatency }
-        if inferenceSeconds < 0.3 { return .relaxed }
-        return .slowModel
+    /// The slowest average window time seen in a live song (0 until one has run). A fanless Mac
+    /// gets slower when warm; the next song then picks a layout with more time per window.
+    private(set) var observedInferenceSeconds: Double = 0
+
+    /// The live engine layout this Mac can sustain at the chosen quality (see
+    /// `LiveEngine.Layout.forModel`). An average window time seen in live use counts as well,
+    /// scaled to the fastest-window measure the thresholds are made for.
+    func liveLayout(quality: LiveEngine.Quality) -> LiveEngine.Layout {
+        LiveEngine.Layout.forModel(inferenceSeconds: max(inferenceSeconds, observedInferenceSeconds / 1.5), quality: quality)
+    }
+
+    /// Records the average window time of a live song.
+    func noteLiveInference(_ seconds: Double) {
+        guard seconds.isFinite, seconds > 0 else { return }
+        observedInferenceSeconds = max(observedInferenceSeconds * 0.9, seconds)
     }
 
     func predictDrumMask(magnitudes: UnsafePointer<Float>, mask: UnsafeMutablePointer<Float>) throws {

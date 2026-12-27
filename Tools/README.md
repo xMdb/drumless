@@ -18,3 +18,15 @@ Setup (any OS): `pip install tensorflow-cpu coremltools numpy librosa soundfile`
 | `make_fixtures.py` | Writes the fixtures used by `CoreTests` for bit-exact Swift-vs-Python comparison |
 | `synth_eval.py` | Synthetic drum-removal benchmark used to choose the mask band settings |
 | `make_icon.py` | Renders the app icon |
+| `lookahead_exp.py`, `layout_exp.py` | Measure the live layouts (window step, look-ahead, predictions averaged): drumless SNR against many full-context windows, and the latency of each. Needs `example.f32`, Spleeter's `audio_example.mp3` decoded to interleaved stereo float32 at 44.1 kHz |
+| `offline_exp.py` | Checks whether averaging more window positions improves files (it changes the result by less than -40 dB) |
+| `wiener_exp.py` | Checks Wiener post-filtering and mask sharpening on a mix with a known answer (needs `norbert` and the live bench corpus in `CORPUS`) |
+
+## Development tools in Swift
+
+| Folder | Purpose |
+|---|---|
+| `stubcheck/` | Type-checks the whole macOS app on Linux against small stand-ins for the Apple frameworks. Run `./check.sh`. |
+| `livebench/` | Replays real songs through the live engine and the live tracker in simulated real time and reports what a listener would hear. Run `CORPUS=<folder> ./run.sh`. |
+
+Both need the Linux build of the Rust library in `RustEngine/lib/linux-x86_64` (`cargo build --release` in `RustEngine`, then copy `target/release/libdrumless_engine.a` there). See the README in each folder.

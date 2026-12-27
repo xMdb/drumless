@@ -27,6 +27,21 @@ struct LiveStatus: Equatable {
     var endSeconds: Double? = nil
     /// … and everything up to it has been played.
     var ended = false
+    /// Stream time of the song's first audible sample (nil until heard).
+    var songStart: Double? = nil
+    /// The click follows a saved tempo map.
+    var mapMode = false
+    /// With the intro held: where the click starts (stream time), once known.
+    var introHeldUntil: Double? = nil
+}
+
+/// The whole song as heard, for the structure analysis at its end (no audio, only features).
+struct LiveSongFeatures {
+    let features: RhythmFeatures
+    /// Stream time of the song's first audible sample.
+    let songStart: Double
+    /// Heard from its start to its end.
+    let complete: Bool
 }
 
 /// Live mode: capture another app's audio, remove the drums in real time (Rust engine + Core ML),
@@ -37,7 +52,9 @@ final class LiveSession {
     let layout: LiveEngine.Layout
     private(set) var source: CaptureSource
     var onStatus: (@MainActor (LiveStatus) -> Void)?
-    var onSchedule: (@MainActor (ClickSchedule) -> Void)?
+    var onSchedule: (@MainActor (ClickSchedule, [Double]) -> Void)?
+    /// The song has ended: its features, for the structure analysis.
+    var onSongFeatures: (@MainActor (LiveSongFeatures) -> Void)?
 
     private var tap: ProcessTap?
     private let captureRing = SPSCRing(channels: 2, minimumCapacity: 48_000 * 30)
@@ -67,6 +84,21 @@ final class LiveSession {
     private let runID = AtomicInt64(0)
     /// "Beat 1 here" requests (handled on the worker, which owns the tracker).
     private let downbeatRequests = AtomicInt64(0)
+    /// Saved structure for the tracker (song time from the first audible sample).
+    private var structure: (tempo: [TempoSegment]?, introEnd: Double?, outroStart: Double?, hold: Bool) = (nil, nil, nil, false)
+    private let structureVersion = AtomicInt64(0)
+
+    /// Structure known before the song plays, and whether the click holds through intro and outro.
+    func setStructure(tempo: [TempoSegment]?, introEnd: Double?, outroStart: Double?, hold: Bool) {
+        settingsLock.lock()
+        structure = (tempo, introEnd, outroStart, hold)
+        settingsLock.unlock()
+        structureVersion.add(1)
+    }
+    private func currentStructure() -> (tempo: [TempoSegment]?, introEnd: Double?, outroStart: Double?, hold: Bool) {
+        settingsLock.lock(); defer { settingsLock.unlock() }
+        return structure
+    }
 
     init(engine: PlaybackEngine, model: DrumMaskPredictor, source: CaptureSource, layout: LiveEngine.Layout = .lowLatency,
          inferenceSeconds: Double = 0.05) {
@@ -77,7 +109,9 @@ final class LiveSession {
         // the first output chunk is (C − 4) frames long and the next one arrives C frames later,
         // plus however long the network takes: buffer enough to bridge that
         let gap = Double(4 * Spec.hop) / Spec.sampleRate
-        engine.setLiveSafety(seconds: gap + 1.5 * inferenceSeconds + 0.03)
+        // short window steps leave little slack when one window runs slow: add half a step
+        let slack = layout.center <= 8 ? 0.5 * layout.stepSeconds : 0
+        engine.setLiveSafety(seconds: gap + 1.5 * inferenceSeconds + 0.03 + slack)
     }
 
     deinit { stop() }
@@ -111,12 +145,28 @@ final class LiveSession {
         endRaw.store(e)
     }
 
-    func stop() {
+    /// The capture tap is running (the captured app is muted).
+    var isCapturing: Bool { tap != nil }
+
+    /// Stops separating and playing (the renderer fades out) but keeps the capture tap, so the
+    /// captured app stays muted until `releaseTap`. Releasing the tap while Music still plays would
+    /// let the original song through at full volume.
+    func detachOutput() {
         runID.add(1)
+        stopWorker()
+        // only if this session's stream is still the one playing (a newer session may own it)
+        if engine.shared.liveRing === outputRing { engine.stopLive() }
+    }
+
+    /// Ends the capture: the captured app is no longer muted.
+    func releaseTap() {
         tap?.stop()
         tap = nil
-        stopWorker()
-        engine.stopLive()
+    }
+
+    func stop() {
+        detachOutput()
+        releaseTap()
     }
 
     /// Discard everything in flight and start a fresh stream (after a seek / song restart).
@@ -205,18 +255,29 @@ final class LiveSession {
         // callbacks are installed before start(); capture them once (they are @MainActor, hence Sendable)
         let statusCallback = onStatus
         let scheduleCallback = onSchedule
+        let featuresCallback = onSongFeatures
+        let structVer = structureVersion
+        let structureSource = { [weak self] () -> (tempo: [TempoSegment]?, introEnd: Double?, outroStart: Double?, hold: Bool) in
+            self?.currentStructure() ?? (nil, nil, nil, false)
+        }
         let statusSink = { (st: LiveStatus) in
             DispatchQueue.main.async {
                 guard runs.load() == run else { return }
                 MainActor.assumeIsolated { statusCallback?(st) }
             }
         }
-        let scheduleSink = { (sched: ClickSchedule) in
+        let scheduleSink = { (sched: ClickSchedule, bars: [Double]) in
             // beats within 0.6 s of playback never change, which covers the hop to the main thread
             DispatchQueue.main.async {
                 guard runs.load() == run else { return }
                 engine.setLiveSchedule(sched)
-                MainActor.assumeIsolated { scheduleCallback?(sched) }
+                MainActor.assumeIsolated { scheduleCallback?(sched, bars) }
+            }
+        }
+        let featuresSink = { (f: LiveSongFeatures) in
+            DispatchQueue.main.async {
+                guard runs.load() == run else { return }
+                MainActor.assumeIsolated { featuresCallback?(f) }
             }
         }
         let settingsSource = { [weak self] () -> (MetronomeSettings, Int64) in
@@ -239,6 +300,8 @@ final class LiveSession {
             var lastRevision = -1
             var lastSettings: Int64 = -1
             var lastPrior: Int64 = -1
+            var lastStructure: Int64 = -1
+            var featuresSent = false
             var lastStrength = -1.0
             var lastDownbeatReq = downbeatReq.load()
             var levelAcc = 0.0, levelCount = 0
@@ -249,6 +312,12 @@ final class LiveSession {
             while stop.load() == 0 {
                 let pv = priorVer.load()
                 if pv != lastPrior { lastPrior = pv; let (p, c) = priorSource(); tracker.setPrior(p, confident: c) }
+                let sv0 = structVer.load()
+                if sv0 != lastStructure {
+                    lastStructure = sv0
+                    let st = structureSource()
+                    tracker.setStructure(tempo: st.tempo, introEnd: st.introEnd, outroStart: st.outroStart, hold: st.hold)
+                }
                 let st = strengthValue.load()
                 if st != lastStrength { lastStrength = st; sep.setStrength(Float(st)) }
                 let requestedEnd = endRequest.load()
@@ -264,6 +333,10 @@ final class LiveSession {
                     engine.setLiveEnd(frame: e)       // exactly what was produced
                     tracker.setEnd(seconds: Double(e) / Spec.sampleRate)
                     capture.discardAll()
+                    if !featuresSent, let s0 = tracker.songStart {
+                        featuresSent = true
+                        featuresSink(LiveSongFeatures(features: tracker.features(), songStart: s0, complete: fromStart))
+                    }
                 } else {
                     var want = blockFrames
                     if requestedEnd >= 0 { want = min(want, Int(requestedEnd - consumed.load())) }
@@ -298,7 +371,7 @@ final class LiveSession {
                 if tracker.revision != lastRevision || sv != lastSettings {
                     lastRevision = tracker.revision
                     lastSettings = sv
-                    scheduleSink(tracker.schedule(s))
+                    scheduleSink(tracker.schedule(s), tracker.barLines(s))
                 }
                 let now = Date()
                 if now.timeIntervalSince(lastStatus) > 0.25 {
@@ -321,6 +394,9 @@ final class LiveSession {
                     status.underruns = Int(shared.underruns.load())
                     status.inferenceSeconds = sep.averageInferenceSeconds
                     status.error = errorText
+                    status.songStart = tracker.songStart
+                    status.mapMode = tracker.mapActive && s.mode == .followSong
+                    status.introHeldUntil = tracker.introHeldUntil
                     let endFrame = shared.liveEndFrame.load()
                     if endFrame >= 0 {
                         status.endSeconds = Double(endFrame) / Spec.sampleRate

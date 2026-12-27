@@ -546,6 +546,30 @@ mod tests {
     }
 
     #[test]
+    fn new_layouts_reconstruct_and_match() {
+        // the layouts the app picks on fast Macs: exact reconstruction, the same output as the
+        // reference layout for a pointwise mask, and latency within the formula
+        let n = 44_100 * 5 + 17;
+        let (l, r) = signal(n, 4);
+        let f = |m: f32| m / (m + 2.0);
+        let (refr, _, _, _, _) = run_engine(Config { input_rate: SAMPLE_RATE, center: 128, lookahead: 64, average: 1 }, &l, &r, &f, 2048);
+        for (c, la, av) in [(4usize, 8usize, 2usize), (4, 16, 4), (8, 8, 4), (8, 8, 2)] {
+            let cfg = Config { input_rate: SAMPLE_RATE, center: c, lookahead: la, average: av };
+            let (z, _, _, ez, lag) = run_engine(cfg, &l, &r, &|_| 0.0, 1000);
+            assert_eq!(ez, 0, "{:?}: mask count errors", (c, la, av));
+            assert_eq!(z.len(), n);
+            let e = (0..n).map(|i| (z[i] - l[i]).abs()).fold(0.0, f32::max);
+            assert!(e < 2e-5, "{:?}: reconstruction error {}", (c, la, av), e);
+            let bound = cfg.latency_frames() * HOP + cfg.center * HOP + 1000;
+            assert!(lag <= bound, "{:?}: lag {} > {}", (c, la, av), lag, bound);
+            let (m, _, _, em, _) = run_engine(cfg, &l, &r, &f, 777);
+            assert_eq!(em, 0);
+            let d = (0..n).map(|i| (m[i] - refr[i]).abs()).fold(0.0, f32::max);
+            assert!(d < 1e-5, "{:?}: differs from the reference layout by {}", (c, la, av), d);
+        }
+    }
+
+    #[test]
     fn latency_matches_the_formula() {
         // feed one hop at a time; record when sample s first becomes available
         let cfg = Config::low_latency(SAMPLE_RATE);
