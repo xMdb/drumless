@@ -128,7 +128,7 @@ struct TransportView: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
         HStack(spacing: 14) {
-            Text(formatTime(model.position)).font(.system(size: 13).monospacedDigit()).foregroundStyle(.secondary).frame(width: 46, alignment: .trailing)
+            PositionLabel(clock: model.clock)
             Button { model.restart() } label: { Image(systemName: "backward.end.fill") }
                 .buttonStyle(.plain).font(.system(size: 18)).help("Restart (⌘R)")
             Button { model.skip(-5) } label: { Image(systemName: "gobackward.5") }
@@ -205,6 +205,14 @@ struct MetronomePanel: View {
     @EnvironmentObject var model: AppModel
     @StateObject private var bpmText = LocalState("")
 
+    private var tapDetail: String {
+        let n = model.tapCount
+        if n == 0 { return "tempo" }
+        if n < 3 { return "\(n) of 3…" }
+        if model.metronome.mode == .steady, let b = model.metronome.manualBPM { return String(format: "%.1f BPM", b) }
+        return "\(n) taps"
+    }
+
     private func submitBPM() {
         model.setManualBPM(Double(bpmText.value.replacingOccurrences(of: ",", with: ".")))
         bpmText.value = ""
@@ -213,15 +221,30 @@ struct MetronomePanel: View {
     var body: some View {
         Panel(title: "Metronome", systemImage: "metronome") {
             HStack(spacing: 8) {
+                TapPad(label: "TAP", detail: tapDetail, onTap: { model.tapTempo(at: $0) })
+                    .frame(width: 88, height: 46)
+                    .help("Tap the tempo here or with the T key. The click keeps counting from the beat you're on.")
                 Button("½×") { model.halfTime() }.help("Half time")
                 Button("2×") { model.doubleTime() }.help("Double time")
-                Button { model.tapTempo() } label: { Label("Tap", systemImage: "hand.tap") }.help("Tap the tempo (T)")
                 TextField("BPM", text: $bpmText.value)
                     .frame(width: 58)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { submitBPM() }
                     .help("Type a tempo and press Return")
                 Button { model.resetTempo() } label: { Image(systemName: "arrow.counterclockwise") }.help("Back to the detected tempo")
+                Menu {
+                    Button(model.displayBPM.map { String(format: "Save %.1f BPM as this song's tempo", $0) } ?? "Save as this song's tempo") {
+                        model.saveSongTempo()
+                    }
+                    .disabled(model.displayBPM == nil)
+                    if let o = model.songTempoOverride {
+                        Button(String(format: "Forget this song's tempo (%.1f BPM)", o)) { model.forgetSongTempo() }
+                    }
+                } label: { Image(systemName: "bookmark") }
+                    .menuStyle(.button)
+                    .buttonStyle(.borderless)
+                    .fixedSize()
+                    .help("Remember a tempo for this song: it's used first every time you play it")
                 Spacer()
             }
             Picker("", selection: $model.metronome.mode) {
@@ -244,14 +267,28 @@ struct MetronomePanel: View {
                 }
                 .frame(width: 150)
                 Picker("Sound", selection: $model.metronome.sound) {
-                    ForEach(ClickSound.allCases) { Text($0.label).tag($0) }
+                    ForEach(ClickSound.synthesized) { Text($0.label).tag($0) }
+                    Divider()
+                    Text(ClickSound.custom.label).tag(ClickSound.custom)
                 }
                 .frame(width: 160)
             }
             .controlSize(.small)
+            if model.metronome.sound == .custom {
+                HStack(spacing: 6) {
+                    Button(model.customClickNames["accent"].map { "Beat 1: \($0)" } ?? "Choose beat 1 sound…") { model.chooseCustomClick(.accent) }
+                        .lineLimit(1).truncationMode(.middle)
+                    Button(model.customClickNames["beat"].map { "Beats: \($0)" } ?? "Choose beat sound…") { model.chooseCustomClick(.beat) }
+                        .lineLimit(1).truncationMode(.middle)
+                    if !model.customClickNames.isEmpty { Button("Clear") { model.clearCustomClicks() } }
+                    Spacer(minLength: 0)
+                }
+                .controlSize(.small)
+                .help("Any audio file: a one-shot from your DAW or sample library. The first 2 seconds are used.")
+            }
             HStack(spacing: 8) {
                 Toggle("Accent beat 1", isOn: $model.metronome.accentDownbeat).toggleStyle(.checkbox)
-                Button("Beat 1 here") { model.setDownbeatHere() }.help("Make the beat nearest the playhead the first beat of the bar")
+                Button("Beat 1 here") { model.setDownbeatHere() }.help("Make the beat you're hearing now the first beat of the bar")
                 Button("Shift 1") { model.shiftDownbeat() }.help("Move beat 1 to the next beat")
                 Spacer()
             }
@@ -340,6 +377,12 @@ struct LivePanel: View {
                 LevelMeter(level: model.liveFinished ? 0 : st.inputLevel)
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
                     StatRow(label: "Tempo", value: LivePanel.tempoText(st))
+                    if !model.tempoSourceLabel.isEmpty {
+                        StatRow(label: "Tempo from", value: model.tempoSourceLabel)
+                    }
+                    if st.accentsPending {
+                        StatRow(label: "Beat 1", value: "finding it… (or press Beat 1 here)")
+                    }
                     StatRow(label: "Beats tracked", value: String(st.beats))
                     StatRow(label: "Delay", value: String(format: "%.1f s", max(0, st.streamSeconds - st.playedSeconds)))
                     if st.inferenceSeconds > 0 {
@@ -410,5 +453,15 @@ enum LiveStrength: CaseIterable, Identifiable {
     }
     var label: String {
         switch self { case .normal: return "Normal"; case .strong: return "Strong"; case .max: return "Max" }
+    }
+}
+
+/// Elapsed time; observes only the playback clock, so the rest of the player doesn't redraw
+/// with every tick.
+@MainActor
+struct PositionLabel: View {
+    @ObservedObject var clock: PlaybackClock
+    var body: some View {
+        Text(formatTime(clock.position)).font(.system(size: 13).monospacedDigit()).foregroundStyle(.secondary).frame(width: 46, alignment: .trailing)
     }
 }

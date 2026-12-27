@@ -71,7 +71,9 @@ enum KeyShortcuts {
         }
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
         switch key {
-        case "t": model.tapTempo(); return true
+        case "t":
+            if !event.isARepeat { model.tapTempo(at: event.timestamp) }   // a held key is not a tap
+            return true
         case "[": model.setLoopA(); return true
         case "]": model.setLoopB(); return true
         case "m": model.clickEnabled.toggle(); return true
