@@ -12,7 +12,12 @@ final class AppModel: ObservableObject {
     enum ModelState: Equatable { case loading, ready, failed(String) }
 
     // MARK: library
-    @Published var library: [LibraryTrack] = []
+    @Published var library: [LibraryTrack] = [] {
+        didSet { librarySearchKeys = library.map { ($0.title + "\u{1}" + $0.artist + "\u{1}" + $0.album).lowercased() }; libraryFilterCache = nil }
+    }
+    /// Lower-cased title/artist/album per track, made once per library load (not per keystroke).
+    private var librarySearchKeys: [String] = []
+    private var libraryFilterCache: (query: String, items: [LibraryTrack])?
     @Published var libraryState: LibraryState = .idle
     @Published var search = ""
     @Published var librarySelection: LibraryTrack.ID?
@@ -25,7 +30,14 @@ final class AppModel: ObservableObject {
     @Published var artwork: NSImage?
     @Published var sourceDescription = ""
     @Published var duration: Double = 0
-    @Published var position: Double = 0
+    /// Playhead and beat light live in their own small object: they change 30 times a second,
+    /// and only the three views that show them should redraw that often (not the sidebar, the
+    /// library list or the settings).
+    let clock = PlaybackClock()
+    var position: Double {
+        get { clock.position }
+        set { if clock.position != newValue { clock.position = newValue } }
+    }
     @Published var isPlaying = false
     @Published var progress: Double = 0
     @Published var progressStage = ""
@@ -40,7 +52,10 @@ final class AppModel: ObservableObject {
     @Published var liveStatus = LiveStatus()
     @Published var modelState: ModelState = .loading
     @Published var canExport = false
-    @Published var currentBeatInBar = -1
+    var currentBeatInBar: Int {
+        get { clock.beatInBar }
+        set { if clock.beatInBar != newValue { clock.beatInBar = newValue } }
+    }
     /// Live mode: the song has been played to its end (press Play / Restart to hear it again).
     @Published var liveFinished = false
     /// Live mode listens to all Mac audio instead of just the Music app (remembered once the
@@ -67,6 +82,8 @@ final class AppModel: ObservableObject {
     /// Live drum removal strength: drumless gain = (1 − drum mask)^strength.
     @Published var liveStrength: Double = 1.5 { didSet { live?.setStrength(liveStrength); save("liveStrength", liveStrength) } }
     @Published var savedTempoCount = 0
+    /// Sidebar: 0 Music library, 1 folders.
+    @Published var sidebarTab = 0 { didSet { save("sidebarTab", sidebarTab) } }
 
     let engine = PlaybackEngine()
     private var model: CoreMLDrumModel?
@@ -77,7 +94,8 @@ final class AppModel: ObservableObject {
     private var schedule: ClickSchedule = .empty { didSet { cacheBeats(schedule) } }
     private var liveSchedule: ClickSchedule = .empty { didSet { cacheBeats(liveSchedule) } }
     private var beatTimes: [Double] = []
-    private var beatIsDown: [Bool] = []
+    private var beatIsDown: [Bool] = [] { didSet { beatsHaveDownbeat = beatIsDown.contains(true) } }
+    private var beatsHaveDownbeat = false
     private var live: LiveSession?
     private var liveOffset: Double = 0
     private var liveStarted = Date()
@@ -91,8 +109,18 @@ final class AppModel: ObservableObject {
     private var liveTempoSaved = false
     private var livePrior: TempoPrior?
     private var tempoLookupTask: Task<Void, Never>?
-    /// Online lookups already done this run (0: not found).
-    private var onlineTempos: [String: Double] = [:]
+    /// Your own tempos per song, and cached online answers.
+    let songTempos: SongTempoStore
+    @Published var tempoSources = TempoSources() {
+        didSet { if let d = try? JSONEncoder().encode(tempoSources) { defaults.set(d, forKey: "tempoSources") } }
+    }
+    /// GetSongBPM API key (kept in the keychain).
+    @Published var getSongBPMKey = "" { didSet { if getSongBPMKey != oldValue { TempoAPIKeys.setGetSongBPM(getSongBPMKey) } } }
+    /// Where the live tempo hint came from ("Deezer + ReccoBeats", "your tempo for this song"…).
+    @Published private(set) var tempoSourceLabel = ""
+    /// The current song's own tempo, if you set one.
+    @Published private(set) var songTempoOverride: Double?
+    @Published private(set) var songTempoCount = 0
     /// The Music app finished the song; the last seconds are still being separated and played.
     private var liveFinishing = false
     /// Music moved on to this song while the previous one was finishing.
@@ -103,6 +131,7 @@ final class AppModel: ObservableObject {
     private var work: Task<Void, Never>?
     private let cancelFlag = AtomicInt64(0)
     private var timer: Timer?
+    private var musicObserver: NSObjectProtocol?
     private var pollCounter = 0
     private var tap = TapTempo()
     private let defaults = UserDefaults.standard
@@ -112,8 +141,13 @@ final class AppModel: ObservableObject {
         let support = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
             ?? FileManager.default.temporaryDirectory
         tempoCache = TempoCache(directory: support.appendingPathComponent("Drumless", isDirectory: true))
+        songTempos = SongTempoStore(directory: support.appendingPathComponent("Drumless", isDirectory: true))
         savedTempoCount = tempoCache.count
+        songTempoCount = songTempos.overrideCount
+        if let td = d.data(forKey: "tempoSources"), let ts = try? JSONDecoder().decode(TempoSources.self, from: td) { tempoSources = ts }
+        getSongBPMKey = TempoAPIKeys.getSongBPM() ?? ""
         if d.object(forKey: "lookUpTempos") != nil { lookUpTempos = d.bool(forKey: "lookUpTempos") }
+        sidebarTab = d.integer(forKey: "sidebarTab") == 1 ? 1 : 0
         if d.object(forKey: "liveStrength") != nil { liveStrength = min(3, max(0.5, d.double(forKey: "liveStrength"))) }
         if d.object(forKey: "drumVolume") != nil { drumVolume = d.double(forKey: "drumVolume") }
         if d.object(forKey: "musicVolume") != nil { musicVolume = d.double(forKey: "musicVolume") }
@@ -139,6 +173,11 @@ final class AppModel: ObservableObject {
         timer = t
         modelLoadTask = Task { await self.loadModel() }
         Task { await self.loadLibrary() }
+        refreshCustomClickNames()
+        musicObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.Music.playerInfo"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.musicPlayerChanged() }
+        }
     }
 
     private func save(_ key: String, _ v: Any) { defaults.set(v, forKey: key) }
@@ -198,11 +237,36 @@ final class AppModel: ObservableObject {
     var filteredLibrary: [LibraryTrack] {
         let q = search.trimmingCharacters(in: .whitespaces).lowercased()
         if q.isEmpty { return library }
-        return library.filter { $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q) || $0.album.lowercased().contains(q) }
+        if let c = libraryFilterCache, c.query == q { return c.items }
+        var out: [LibraryTrack] = []
+        for (i, key) in librarySearchKeys.enumerated() where i < library.count && key.contains(q) { out.append(library[i]) }
+        libraryFilterCache = (q, out)
+        return out
     }
 
-    func refreshNowPlaying() {
-        nowPlaying = try? MusicAppBridge.shared.nowPlaying()
+    private var nowPlayingPollInFlight = false
+    /// Ask Music what it is playing (off the main thread); `then` runs on the main thread.
+    func refreshNowPlaying(then: (() -> Void)? = nil) {
+        if nowPlayingPollInFlight && then == nil { return }
+        nowPlayingPollInFlight = true
+        Task { [weak self] in
+            let r = await MusicAppBridge.shared.poll()
+            guard let self = self else { return }
+            self.nowPlayingPollInFlight = false
+            switch r {
+            case .track(let np): self.nowPlaying = np
+            case .stopped, .notRunning: self.nowPlaying = nil
+            case .failed: break   // keep what we knew
+            }
+            then?()
+        }
+    }
+
+    func refreshArtwork() {
+        Task { [weak self] in
+            let img = try? await MusicAppBridge.shared.perform { $0.currentArtwork() }
+            if let img = img { self?.artwork = img }
+        }
     }
 
     // MARK: - choosing songs
@@ -247,7 +311,10 @@ final class AppModel: ObservableObject {
     }
 
     func useNowPlaying() {
-        refreshNowPlaying()
+        refreshNowPlaying { [weak self] in self?.practiceNowPlaying() }
+    }
+
+    private func practiceNowPlaying() {
         guard let np = nowPlaying else {
             alertMessage = "Nothing is playing in the Music app. Start a song in Music, then try again."
             return
@@ -255,7 +322,8 @@ final class AppModel: ObservableObject {
         stopEverything()
         title = np.title
         artist = np.artist
-        artwork = MusicAppBridge.shared.currentArtwork()
+        artwork = nil
+        refreshArtwork()
         if let url = np.fileURL {
             currentItem = LibraryTrack(id: np.persistentID, title: np.title, artist: np.artist, album: np.album, duration: np.duration,
                                        fileURL: url, isProtected: false, isCloudOnly: false, bpm: 0, genre: "")
@@ -265,7 +333,7 @@ final class AppModel: ObservableObject {
                 if protected {
                     self.startLive(persistentID: nil, fromNowPlaying: true, bpmTag: 0)
                 } else {
-                    try? MusicAppBridge.shared.pause()
+                    MusicAppBridge.shared.send { try $0.pause() }
                     self.processLocal(url: url, bpmTag: 0)
                 }
             }
@@ -305,37 +373,13 @@ final class AppModel: ObservableObject {
             guard let model = await self.requireModel() else { self.mode = .empty; return }
             if Task.isCancelled { return }
             self.progressStage = "Opening…"
-            let tag = bpmTag > 0 ? Double(bpmTag) : nil
+            // your own tempo for the song wins over Music's BPM field
+            self.songTempoOverride = self.currentTempoKey.flatMap { self.songTempos.override($0) }
+            let tag = self.songTempoOverride ?? (bpmTag > 0 ? Double(bpmTag) : nil)
             let result: Result<PreparedTrack, Error> = await Task.detached(priority: .userInitiated) { () -> Result<PreparedTrack, Error> in
-                do {
-                    let cancelled = { cancel.load() != 0 }
-                    if let cached = StemCache.load(for: url) {
-                        reporter.report(0.3, "Opening saved drumless track…")
-                        let mix = try AudioFileLoader.load(url) { reporter.report(0.3 + 0.6 * $0, nil) }
-                        if cancelled() { throw SeparationError.cancelled }
-                        let drumless = cached.drumless.count == mix.count ? cached.drumless : nil
-                        if let dl = drumless {
-                            let drums = mix.subtracting(dl)
-                            return .success(PreparedTrack(track: TrackAudio(drumless: dl, drums: drums), analysis: cached.meta.analysis,
-                                                     waveDrumless: AudioFileLoader.peaks(dl, columns: 1600),
-                                                     waveDrums: AudioFileLoader.peaks(drums, columns: 1600), fromCache: true))
-                        }
-                    }
-                    reporter.report(0, "Decoding audio…")
-                    let mix = try AudioFileLoader.load(url) { reporter.report(0.06 * $0, nil) }
-                    if cancelled() { throw SeparationError.cancelled }
-                    reporter.report(0.06, "Removing drums…")
-                    let sep = OfflineSeparator(predictor: model)
-                    let out = try sep.separate(mix, progress: { reporter.report(0.06 + 0.88 * $0, nil) }, isCancelled: cancelled)
-                    reporter.report(0.95, "Finding the beat…")
-                    let analysis = RhythmAnalyzer.analyze(out.features, beatsPerBar: 4, metadataBPM: tag)
-                    let drums = mix.subtracting(out.drumless)
-                    StemCache.store(for: url, drumless: out.drumless, analysis: analysis, title: songTitle)
-                    return .success(PreparedTrack(track: TrackAudio(drumless: out.drumless, drums: drums), analysis: analysis,
-                                             waveDrumless: AudioFileLoader.peaks(out.drumless, columns: 1600),
-                                             waveDrums: AudioFileLoader.peaks(drums, columns: 1600), fromCache: false))
-                } catch {
-                    return .failure(error)
+                Result {
+                    try AppModel.prepareTrack(url: url, model: model, metadataBPM: tag, title: songTitle,
+                                              cancelled: { cancel.load() != 0 }, report: { p, stage in reporter.report(p, stage) })
                 }
             }.value
             if cancel.load() != 0 { return }
@@ -347,6 +391,40 @@ final class AppModel: ObservableObject {
                 self.alertMessage = e.localizedDescription
             }
         }
+    }
+
+    /// Decode, separate and analyse a song file (or open its saved drumless version). Any thread.
+    nonisolated static func prepareTrack(url: URL, model: CoreMLDrumModel, metadataBPM tag: Double?, title: String,
+                                         cancelled: @escaping () -> Bool, report: @escaping (Double, String?) -> Void) throws -> PreparedTrack {
+        if let cached = StemCache.load(for: url) {
+            report(0.3, "Opening saved drumless track…")
+            var drums = cached.drums
+            if drums == nil {
+                // saved before drums were stored: rebuild them from the original
+                let mix = try TrackLoader.decode(url, progress: { report(0.3 + 0.6 * $0, nil) }, isCancelled: cancelled)
+                if mix.count == cached.drumless.count { drums = mix.subtracting(cached.drumless) }
+            }
+            if cancelled() { throw SeparationError.cancelled }
+            if let dr = drums {
+                let dl = cached.drumless
+                return PreparedTrack(track: TrackAudio(drumless: dl, drums: dr), analysis: cached.meta.analysis,
+                                     waveDrumless: AudioFileLoader.peaks(dl, columns: 1600),
+                                     waveDrums: AudioFileLoader.peaks(dr, columns: 1600), fromCache: true)
+            }
+        }
+        report(0, "Reading audio…")
+        let mix = try TrackLoader.decode(url, progress: { report(0.08 * $0, nil) }, isCancelled: cancelled)
+        if cancelled() { throw SeparationError.cancelled }
+        report(0.08, "Removing drums…")
+        let sep = OfflineSeparator(predictor: model)
+        let out = try sep.separate(mix, progress: { report(0.08 + 0.86 * $0, nil) }, isCancelled: cancelled)
+        report(0.95, "Finding the beat…")
+        let analysis = RhythmAnalyzer.analyze(out.features, beatsPerBar: 4, metadataBPM: tag)
+        let drums = mix.subtracting(out.drumless)
+        StemCache.store(for: url, drumless: out.drumless, drums: drums, analysis: analysis, title: title)
+        return PreparedTrack(track: TrackAudio(drumless: out.drumless, drums: drums), analysis: analysis,
+                             waveDrumless: AudioFileLoader.peaks(out.drumless, columns: 1600),
+                             waveDrums: AudioFileLoader.peaks(drums, columns: 1600), fromCache: false)
     }
 
     private func install(_ p: PreparedTrack) {
@@ -372,6 +450,60 @@ final class AppModel: ObservableObject {
             infoMessage = "The beat in this song is hard to follow — check the metronome and use ½× / 2× or Tap if needed."
         }
         if autoPlay { play() }
+        prefetchNext()
+    }
+
+    // MARK: - folders
+
+    /// Folders added to the sidebar (local, external or network shares).
+    let folders = FolderLibrary()
+    /// The folder song being played (the next ones are prepared ahead).
+    private var folderContext: (root: String, file: FolderFile)?
+    private var prefetchTask: Task<Void, Never>?
+    private var prefetchCancel = AtomicInt64(0)
+    @Published private(set) var prefetching: String?
+
+    func playFolderFile(_ f: FolderFile, root: String) {
+        guard let url = folders.url(of: f, in: root) else { return }
+        librarySelection = nil
+        select(LibraryTrack.fileTrack(url: url))
+        folderContext = (root, f)   // after select(): stopEverything() clears it
+    }
+
+    func isReady(_ f: FolderFile, root: String) -> Bool {
+        guard let u = folders.url(of: f, in: root) else { return false }
+        return StemCache.isCached(key: StemCache.key(path: u.path, size: f.size, modified: f.modified))
+    }
+
+    /// Prepare the next two songs of the folder in the background (low priority), so they open
+    /// at once. Stops as soon as you pick something else.
+    private func prefetchNext() {
+        cancelPrefetch()
+        guard let ctx = folderContext, let model = model else { return }
+        let urls = folders.next(after: ctx.file, in: ctx.root, count: 2).compactMap { f -> URL? in
+            guard let u = folders.url(of: f, in: ctx.root), !isReady(f, root: ctx.root) else { return nil }
+            return u
+        }
+        guard !urls.isEmpty else { return }
+        let flag = AtomicInt64(0)
+        prefetchCancel = flag
+        prefetchTask = Task { [weak self] in
+            for u in urls {
+                if flag.load() != 0 { break }
+                self?.prefetching = u.deletingPathExtension().lastPathComponent
+                _ = await Task.detached(priority: .background) {
+                    try? AppModel.prepareTrack(url: u, model: model, metadataBPM: nil, title: u.deletingPathExtension().lastPathComponent,
+                                               cancelled: { flag.load() != 0 }, report: { _, _ in })
+                }.value
+            }
+            if flag.load() == 0 { self?.prefetching = nil }
+        }
+    }
+
+    private func cancelPrefetch() {
+        prefetchCancel.store(1)
+        prefetchTask = nil
+        prefetching = nil
     }
 
     // MARK: - live path
@@ -408,19 +540,23 @@ final class AppModel: ObservableObject {
                 }
                 try self.beginLiveSession(model: model, source: source, fromSongStart: startAt <= 0)
                 self.liveSourceLabel = source == .musicApp ? "the Music app" : "all Mac audio"
-                if let pid = persistentID {
-                    try bridge.play(persistentID: pid)
-                } else if fromNowPlaying {
-                    try bridge.restartCurrent()
-                } else {
-                    try bridge.resume()
+                try await bridge.perform { b in
+                    if let pid = persistentID {
+                        try b.play(persistentID: pid)
+                    } else if fromNowPlaying {
+                        try b.restartCurrent()
+                    } else {
+                        try b.resume()
+                    }
+                    if startAt > 0 { try? b.setPosition(startAt) }
                 }
-                if startAt > 0 { try? bridge.setPosition(startAt) }
+                if Task.isCancelled { return }
                 self.liveOffset = startAt
                 self.liveStarted = Date()
                 self.mode = .live
                 self.isPlaying = true
-                let np = try? bridge.nowPlaying()
+                var np: NowPlaying? = nil
+                if case .track(let t) = await bridge.poll() { np = t }
                 self.duration = np?.duration ?? 0
                 self.lastMusicDuration = self.duration
                 self.lastMusicPosition = startAt
@@ -434,7 +570,7 @@ final class AppModel: ObservableObject {
                         self.applyLivePrior(fromSongStart: startAt <= 0)
                     }
                 }
-                if self.artwork == nil { self.artwork = bridge.currentArtwork() }
+                if self.artwork == nil { self.refreshArtwork() }
                 self.analysis = nil
                 self.waveDrumless = []; self.waveDrums = []
                 self.beatMarks = []; self.barMarks = []
@@ -477,30 +613,78 @@ final class AppModel: ObservableObject {
         tempoLookupTask = nil
         liveSong = (key, title, artist, duration, bpmTag)
         liveTempoSaved = false
-        guard lookUpTempos, tempoCache.get(key) == nil, onlineTempos[key] == nil, !title.isEmpty else { return }
+        songTempoOverride = songTempos.override(key)
+        if metronome.downbeatShift != 0 { metronome.downbeatShift = 0 }   // a correction belongs to one song
+        let anySource = tempoSources.deezer || tempoSources.reccoBeats || tempoSources.getSongBPM
+        guard lookUpTempos, anySource, tempoCache.get(key) == nil, songTempos.override(key) == nil,
+              songTempos.online(key) == nil, !title.isEmpty else { return }
+        let sources = tempoSources
         tempoLookupTask = Task { [weak self] in
-            let b = await TempoLookup.bpm(title: title, artist: artist, duration: duration)
+            let keyGSB = sources.getSongBPM ? TempoAPIKeys.getSongBPM() : nil
+            let r = await TempoLookup.lookup(title: title, artist: artist, duration: duration, sources: sources, getSongBPMKey: keyGSB)
             guard let self = self, !Task.isCancelled else { return }
-            self.onlineTempos[key] = b ?? 0
-            if b != nil, self.liveSong?.key == key, let s = self.live { self.applyLivePrior(fromSongStart: s.fromSongStart) }
+            self.songTempos.setOnline(key, r)
+            if self.liveSong?.key == key, let s = self.live { self.applyLivePrior(fromSongStart: s.fromSongStart) }
         }
     }
 
-    /// Hand the best tempo hint to the live session: a saved grid (exact, so the click starts with
-    /// the song), else the library's BPM tag, else the online BPM.
+    /// Hand the best tempo hint to the live session, best first: the grid saved from an earlier
+    /// play (exact, so the click starts with the song and knows beat 1), the tempo you set for this
+    /// song, then Music's BPM field and the online databases (combined; two agreeing is "confirmed").
     private func applyLivePrior(fromSongStart: Bool) {
         var p: TempoPrior? = nil
+        var confident = false
+        var label = ""
         if let song = liveSong {
             if let c = tempoCache.get(song.key) {
                 p = fromSongStart ? .grid(c) : .bpm(c.bpm)
-            } else if song.bpmTag > 0 {
-                p = .bpm(Double(song.bpmTag))
-            } else if let b = onlineTempos[song.key], b > 0 {
-                p = .bpm(b)
+                confident = true
+                label = "saved from an earlier play"
+            } else if let o = songTempos.override(song.key) {
+                p = .bpm(o)
+                confident = true
+                label = "your tempo for this song"
+            } else {
+                var answers: [(source: String, bpm: Double)] = []
+                if song.bpmTag > 0 { answers.append(("Music BPM field", Double(song.bpmTag))) }
+                if let o = songTempos.online(song.key), let b = o.bpm {
+                    for src in o.sources { answers.append((src, b)) }
+                }
+                if let c = TempoConsensus.combine(answers) {
+                    p = .bpm(c.bpm)
+                    confident = c.confirmed
+                    label = Array(NSOrderedSet(array: c.sources)).compactMap { $0 as? String }.joined(separator: " + ")
+                }
             }
         }
         livePrior = p
-        live?.setTempoPrior(p)
+        tempoSourceLabel = label
+        live?.setTempoPrior(p, confident: confident)
+    }
+
+    /// The key the current song's tempo is stored under.
+    private var currentTempoKey: String? {
+        if mode == .live { return liveSong?.key }
+        guard let item = currentItem else { return nil }
+        return TempoCache.key(persistentID: item.id, title: item.title, artist: item.artist, duration: item.duration)
+    }
+
+    /// Remember the tempo shown now as this song's tempo (used first from now on).
+    func saveSongTempo() {
+        guard let key = currentTempoKey, let b = displayBPM, b >= 30, b <= 300 else { return }
+        let v = (b * 100).rounded() / 100
+        songTempos.setOverride(key, v)
+        songTempoOverride = v
+        songTempoCount = songTempos.overrideCount
+        if mode == .live { applyLivePrior(fromSongStart: live?.fromSongStart ?? true) }
+    }
+
+    func forgetSongTempo() {
+        guard let key = currentTempoKey else { return }
+        songTempos.setOverride(key, nil)
+        songTempoOverride = nil
+        songTempoCount = songTempos.overrideCount
+        if mode == .live { applyLivePrior(fromSongStart: live?.fromSongStart ?? true) }
     }
 
     /// Save a tempo the live tracker has confirmed over the whole song so far.
@@ -513,8 +697,10 @@ final class AppModel: ObservableObject {
 
     func forgetSavedTempos() {
         tempoCache.removeAll()
-        onlineTempos.removeAll()
+        songTempos.removeAll()
         savedTempoCount = 0
+        songTempoCount = 0
+        songTempoOverride = nil
         liveTempoSaved = false
     }
 
@@ -544,7 +730,7 @@ final class AppModel: ObservableObject {
                 try beginLiveSession(model: model, source: .systemExceptSelf, fromSongStart: true)
                 liveSourceLabel = "all Mac audio"
                 fallbackStarted = Date()
-                if let pid = livePersistentID { try? MusicAppBridge.shared.play(persistentID: pid) } else { try? MusicAppBridge.shared.setPosition(0) }
+                if let pid = livePersistentID { MusicAppBridge.shared.send { try $0.play(persistentID: pid) } } else { MusicAppBridge.shared.send { try $0.setPosition(0) } }
                 liveOffset = 0
                 lastMusicPosition = 0
                 lastMusicPoll = Date()
@@ -567,7 +753,7 @@ final class AppModel: ObservableObject {
         liveFinishing = true
         pendingNextTrack = next
         if let n = next {
-            try? MusicAppBridge.shared.pause()   // don't capture the next song while this one finishes
+            MusicAppBridge.shared.send { try $0.pause() }   // don't capture the next song while this one finishes
             // the new song started n.position seconds ago: end this one just before it
             s.finishStream(atCapturedSeconds: s.capturedSeconds - n.position - 0.15)
         } else {
@@ -585,11 +771,11 @@ final class AppModel: ObservableObject {
             title = next.title
             artist = next.artist
             duration = next.duration
-            artwork = MusicAppBridge.shared.currentArtwork()
+            refreshArtwork()
             lastMusicDuration = next.duration
             lastMusicPosition = 0
             lastMusicPoll = Date()
-            try? MusicAppBridge.shared.restartCurrent()
+            MusicAppBridge.shared.send { try $0.restartCurrent() }
             liveOffset = 0
             prepareLiveTempo(persistentID: next.persistentID, title: next.title, artist: next.artist, duration: next.duration,
                              bpmTag: libraryBPM(next.persistentID))
@@ -634,7 +820,7 @@ final class AppModel: ObservableObject {
             isPlaying = true
         case .live:
             if liveFinished { replayLive(); return }
-            if !liveFinishing { try? MusicAppBridge.shared.resume() }   // the song is over in Music while it finishes here
+            if !liveFinishing { MusicAppBridge.shared.send { try $0.resume() } }   // the song is over in Music while it finishes here
             live?.setPaused(false)
             isPlaying = true
         default: break
@@ -648,7 +834,7 @@ final class AppModel: ObservableObject {
             position = Double(engine.positionFrames) / Spec.sampleRate
         case .live:
             if liveFinished { break }
-            if !liveFinishing { try? MusicAppBridge.shared.pause() }
+            if !liveFinishing { MusicAppBridge.shared.send { try $0.pause() } }
             live?.setPaused(true)
         default: break
         }
@@ -662,7 +848,7 @@ final class AppModel: ObservableObject {
             if !isPlaying { play() }
         case .live:
             if liveFinished || live == nil { replayLive(); return }
-            if let pid = livePersistentID { try? MusicAppBridge.shared.play(persistentID: pid) } else { try? MusicAppBridge.shared.restartCurrent() }
+            if let pid = livePersistentID { MusicAppBridge.shared.send { try $0.play(persistentID: pid) } } else { MusicAppBridge.shared.send { try $0.restartCurrent() } }
             liveOffset = 0
             liveFinishing = false
             pendingNextTrack = nil
@@ -690,7 +876,7 @@ final class AppModel: ObservableObject {
         case .live:
             if liveFinished || live == nil { replayLive(from: target); return }
             if liveFinishing { return }   // the song is over in Music; let it finish
-            try? MusicAppBridge.shared.setPosition(target)
+            MusicAppBridge.shared.send { try $0.setPosition(target) }
             liveOffset = target
             lastMusicPosition = target
             lastMusicPoll = Date()
@@ -709,7 +895,7 @@ final class AppModel: ObservableObject {
         work = nil
         if mode == .live || live != nil {
             stopLiveSession()
-            try? MusicAppBridge.shared.pause()
+            MusicAppBridge.shared.send { try $0.pause() }
         }
         engine.pause()
         engine.load(nil)
@@ -729,12 +915,17 @@ final class AppModel: ObservableObject {
         liveStatus = LiveStatus()
         liveSong = nil
         livePrior = nil
+        tempoSourceLabel = ""
         tempoLookupTask?.cancel()
         tempoLookupTask = nil
         liveFinished = false
         liveFinishing = false
         pendingNextTrack = nil
         tap = TapTempo()
+        tapCount = 0
+        steadyAnchor = nil
+        folderContext = nil
+        cancelPrefetch()
     }
 
     private func cacheBeats(_ s: ClickSchedule) {
@@ -753,7 +944,7 @@ final class AppModel: ObservableObject {
             let i = lo - 1
             if i >= 0 && t - beatTimes[i] < 2.5 {
                 let N = max(1, metronome.beatsPerBar)
-                if beatIsDown.contains(true) {
+                if beatsHaveDownbeat {
                     var k = i
                     while k >= 0 && !beatIsDown[k] && i - k < N { k -= 1 }
                     value = k >= 0 && beatIsDown[k] ? (i - k) % N : i % N
@@ -790,23 +981,49 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private var livePollInFlight = false
+
+    /// Ask Music (off the main thread) whether the song is still playing.
     private func checkLiveSongChange() {
-        guard live != nil, !liveFinishing, !liveFinished else { return }
+        guard live != nil, !liveFinishing, !liveFinished, !livePollInFlight else { return }
+        livePollInFlight = true
+        let sent = Date()
+        Task { [weak self] in
+            let r = await MusicAppBridge.shared.poll()
+            guard let self = self else { return }
+            self.livePollInFlight = false
+            self.handleLivePoll(r, sentAt: sent)
+        }
+    }
+
+    /// Music posts this whenever its player changes (play, pause, stop, next song).
+    private func musicPlayerChanged() {
+        if mode == .live { checkLiveSongChange() } else { refreshNowPlaying() }
+    }
+
+    private func handleLivePoll(_ r: MusicPoll, sentAt: Date) {
+        guard mode == .live, live != nil, !liveFinishing, !liveFinished else { return }
         let now = Date()
         let est = lastMusicPosition + (isPlaying ? now.timeIntervalSince(lastMusicPoll) : 0)
         let nearEnd = lastMusicDuration > 0 && est >= lastMusicDuration - 2.5
         let settled = now.timeIntervalSince(liveStarted) > 3
-        guard let np = try? MusicAppBridge.shared.nowPlaying() else {
-            // Music stopped: the song ended (it plays once), or it was stopped there
-            if isPlaying && settled && MusicAppBridge.shared.isRunning { finishLiveSong(next: nil) }
+        let np: NowPlaying
+        switch r {
+        case .failed:
+            return   // Music was busy or slow to answer: that says nothing about the song
+        case .notRunning, .stopped:
+            // Music stopped: the song ended (it plays once), or it was stopped or quit there
+            if isPlaying && settled { finishLiveSong(next: nil) }
             return
+        case .track(let t):
+            np = t
         }
         if let known = livePersistentID, !np.persistentID.isEmpty, np.persistentID != known {
             finishLiveSong(next: np)   // Music moved on: finish this song first
             return
         }
         lastMusicPosition = np.position
-        lastMusicPoll = now
+        lastMusicPoll = sentAt
         if np.duration > 0 { lastMusicDuration = np.duration; duration = np.duration }
         if np.state == "paused" || np.state == "stopped" {
             guard isPlaying && settled else { return }
@@ -832,6 +1049,13 @@ final class AppModel: ObservableObject {
     // MARK: - metronome
 
     private func metronomeChanged(old: MetronomeSettings) {
+        // a new steady tempo (tapped, typed or switched to) carries on from the next beat of the
+        // click being heard, keeping its place in the bar
+        if metronome.mode != .steady {
+            steadyAnchor = nil
+        } else if mode == .offline, old.mode != .steady || old.manualBPM != metronome.manualBPM || old.tempoMultiplier != metronome.tempoMultiplier {
+            steadyAnchor = nextBeatAnchor(using: old)
+        }
         if old.mode != metronome.mode {
             var m = metronome
             if m.mode == .steady && m.manualBPM == nil, let bpm = displayBPM {
@@ -853,7 +1077,7 @@ final class AppModel: ObservableObject {
             live?.updateSettings(metronome)
         default:
             guard let a = analysis, duration > 0 else { schedule = .empty; engine.setSchedule(.empty); return }
-            let s = MetronomeBuilder.schedule(a, metronome, duration: duration)
+            let s = MetronomeBuilder.schedule(a, metronome, duration: duration, steadyAnchor: steadyAnchor)
             schedule = s
             engine.setSchedule(s)
             let off = metronome.offsetMs / 1000
@@ -863,7 +1087,7 @@ final class AppModel: ObservableObject {
             }
             if !metronome.accentDownbeat || metronome.beatsPerBar <= 1 {
                 // still show bar lines
-                let (b, d) = MetronomeBuilder.beats(a, metronome, duration: duration)
+                let (b, d) = MetronomeBuilder.beats(a, metronome, duration: duration, steadyAnchor: steadyAnchor)
                 let N = max(1, metronome.beatsPerBar)
                 bars = b.enumerated().filter { (($0.offset - d) % N + N) % N == 0 }.map { $0.element }
             }
@@ -894,15 +1118,33 @@ final class AppModel: ObservableObject {
         metronome = m
     }
 
-    func tapTempo() {
-        let t = ProcessInfo.processInfo.systemUptime
-        if let bpm = tap.tap(at: t) {
-            var m = metronome
-            m.mode = .steady
-            m.manualBPM = (bpm * 10).rounded() / 10
-            m.tempoMultiplier = 1
-            metronome = m
-        }
+    /// Taps so far in the current tap sequence (for the tap pad's feedback).
+    @Published private(set) var tapCount = 0
+
+    /// `timestamp`: the input event's time (seconds since boot, like `NSEvent.timestamp`), so a
+    /// busy main thread can't delay a tap. Taps register on the press, not the release.
+    func tapTempo(at timestamp: TimeInterval? = nil) {
+        let t = timestamp ?? NSApp.currentEvent?.timestamp ?? ProcessInfo.processInfo.systemUptime
+        let bpm = tap.tap(at: t)
+        if tapCount != tap.count { tapCount = tap.count }
+        guard let b = bpm else { return }
+        let rounded = (b * 10).rounded() / 10
+        // the same tempo again: nothing to rebuild (keeps every tap cheap)
+        if metronome.mode == .steady, metronome.tempoMultiplier == 1, let cur = metronome.manualBPM, abs(cur - rounded) < 0.05 { return }
+        var m = metronome
+        m.mode = .steady
+        m.manualBPM = rounded
+        m.tempoMultiplier = 1
+        metronome = m
+    }
+
+    /// The next beat of the click as it stands (for a steady grid that continues from it).
+    private var steadyAnchor: MetronomeBuilder.SteadyAnchor?
+    private func nextBeatAnchor(using s: MetronomeSettings) -> MetronomeBuilder.SteadyAnchor? {
+        guard let a = analysis, duration > 0 else { return nil }
+        let (b, d) = MetronomeBuilder.beats(a, s, duration: duration, steadyAnchor: s.mode == .steady ? steadyAnchor : nil)
+        let now = isPlaying ? Double(engine.positionFrames) / Spec.sampleRate : position
+        return MetronomeBuilder.anchor(after: now + 0.03, beats: b, downbeat: d, beatsPerBar: s.beatsPerBar, shift: s.downbeatShift)
     }
 
     func setManualBPM(_ bpm: Double?) {
@@ -919,6 +1161,12 @@ final class AppModel: ObservableObject {
 
     /// Make the beat under the playhead (or the next one) beat "1".
     func setDownbeatHere() {
+        if mode == .live {
+            // the live tracker numbers its own beats: make the one being heard "1"
+            if metronome.downbeatShift != 0 { metronome.downbeatShift = 0 }
+            live?.setDownbeatHere()
+            return
+        }
         guard mode == .offline, let a = analysis else {
             metronome.downbeatShift = (metronome.downbeatShift + 1) % max(1, metronome.beatsPerBar)
             return
@@ -944,6 +1192,35 @@ final class AppModel: ObservableObject {
         a.downbeatIndex = a.downbeatIndex + metronome.downbeatShift
         a.beatsPerBar = metronome.beatsPerBar
         StemCache.updateAnalysis(for: url, analysis: a)
+    }
+
+    // MARK: - custom click samples
+
+    @Published private(set) var customClickNames: [String: String] = [:]
+
+    func refreshCustomClickNames() {
+        var d: [String: String] = [:]
+        for r in CustomClicks.Role.allCases { if let n = CustomClicks.name(r) { d[r.rawValue] = n } }
+        customClickNames = d
+    }
+
+    func chooseCustomClick(_ role: CustomClicks.Role) {
+        guard let url = CustomClicks.choose(role) else { return }
+        Task { [weak self] in
+            let err: String? = await Task.detached(priority: .userInitiated) { () -> String? in
+                do { try CustomClicks.importSample(from: url, as: role); return nil } catch { return error.localizedDescription }
+            }.value
+            guard let self = self else { return }
+            if let e = err { self.alertMessage = "Couldn't use that sound: \(e)"; return }
+            self.refreshCustomClickNames()
+            if self.metronome.sound != .custom { self.metronome.sound = .custom } else { self.engine.setClickSound(.custom, force: true) }
+        }
+    }
+
+    func clearCustomClicks() {
+        CustomClicks.clear()
+        refreshCustomClickNames()
+        if metronome.sound == .custom { engine.setClickSound(.custom, force: true) }
     }
 
     func nudge(ms: Double) { metronome.offsetMs = max(-250, min(250, metronome.offsetMs + ms)) }
@@ -1070,6 +1347,13 @@ struct PreparedTrack: @unchecked Sendable {
 }
 
 /// Thread-safe, throttled progress forwarding.
+/// The fast-changing part of the player state (see `AppModel.clock`).
+@MainActor
+final class PlaybackClock: ObservableObject {
+    @Published var position: Double = 0
+    @Published var beatInBar = -1
+}
+
 final class ProgressReporter: @unchecked Sendable {
     private let sink: (Double, String?) -> Void
     private var last = -1.0

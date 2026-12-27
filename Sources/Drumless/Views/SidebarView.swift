@@ -9,9 +9,17 @@ struct SidebarView: View {
             NowPlayingCard()
                 .padding(.horizontal, 10)
                 .padding(.top, 10)
+            Picker("", selection: $model.sidebarTab) {
+                Text("Music").tag(0)
+                Text("Folders").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .padding(.horizontal, 10)
+            .padding(.top, 8)
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search your Music library", text: $model.search)
+                TextField(model.sidebarTab == 0 ? "Search your Music library" : "Search your folders", text: $model.search)
                     .textFieldStyle(.plain)
                 if !model.search.isEmpty {
                     Button { model.search = "" } label: { Image(systemName: "xmark.circle.fill") }
@@ -21,14 +29,23 @@ struct SidebarView: View {
             .padding(8)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color(white: 1, opacity: 0.06)))
             .padding(10)
-            LibraryList()
+            if model.sidebarTab == 0 {
+                LibraryList()
+            } else {
+                FolderBrowser(folders: model.folders)
+            }
             Divider()
             HStack {
-                Button {
-                    OpenPanel.chooseAudioFile { model.openFile($0) }
-                } label: { Label("Open File…", systemImage: "folder") }
+                if model.sidebarTab == 0 {
+                    Button {
+                        OpenPanel.chooseAudioFile { model.openFile($0) }
+                    } label: { Label("Open File…", systemImage: "doc") }
+                } else {
+                    Button { model.folders.chooseFolder() } label: { Label("Add Folder…", systemImage: "folder.badge.plus") }
+                        .help("Add a folder of audio files: on this Mac, an external drive or a network (SMB) share")
+                }
                 Spacer()
-                LibraryStatusLabel()
+                if model.sidebarTab == 0 { LibraryStatusLabel() } else { FolderStatusLabel(folders: model.folders) }
             }
             .padding(10)
         }
@@ -160,5 +177,118 @@ struct TrackRow: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+@MainActor
+struct FolderBrowser: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var folders: FolderLibrary
+
+    var body: some View {
+        if folders.roots.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "folder.badge.plus").font(.system(size: 30)).foregroundStyle(.secondary)
+                Text("Add a folder of songs (FLAC, MP3, AAC, WAV, AIFF…). A network share works too: connect to it in Finder (⌘K), then add its folder.")
+                    .multilineTextAlignment(.center).foregroundStyle(.secondary).font(.callout)
+                Button("Add Folder…") { folders.chooseFolder() }
+            }
+            .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if !model.search.trimmingCharacters(in: .whitespaces).isEmpty {
+            let results = folders.search(model.search)
+            List(results) { r in
+                FolderFileRow(file: r.file, root: r.root, showDir: true)
+            }
+            .listStyle(.sidebar)
+        } else {
+            List {
+                ForEach(folders.roots) { root in
+                    Section {
+                        OutlineGroup(root.tree, children: \.children) { node in
+                            if let f = node.file {
+                                FolderFileRow(file: f, root: root.id, showDir: false)
+                            } else {
+                                Label(node.name, systemImage: "folder").lineLimit(1).font(.system(size: 12.5))
+                            }
+                        }
+                    } header: {
+                        FolderRootHeader(root: root, folders: folders)
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+        }
+    }
+}
+
+@MainActor
+struct FolderRootHeader: View {
+    let root: FolderRoot
+    @ObservedObject var folders: FolderLibrary
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: root.isNetwork ? "network" : "folder.fill").foregroundStyle(.secondary)
+            Text(root.name).lineLimit(1)
+            Spacer(minLength: 4)
+            if root.scanning {
+                ProgressView().controlSize(.mini)
+                Text("\(root.scanned)").font(.system(size: 10).monospacedDigit()).foregroundStyle(.secondary)
+            } else if let e = root.error {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.orange).help(e)
+            }
+            Menu {
+                Button("Rescan") { folders.rescan(root.id) }
+                Button("Show in Finder") { folders.reveal(root.id) }
+                Divider()
+                Button("Remove from Drumless") { folders.remove(root.id) }
+            } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.button)
+                .buttonStyle(.borderless)
+                .fixedSize()
+        }
+        .help(root.url.path)
+    }
+}
+
+@MainActor
+struct FolderFileRow: View {
+    @EnvironmentObject var model: AppModel
+    let file: FolderFile
+    let root: String
+    let showDir: Bool
+    var body: some View {
+        let ready = model.isReady(file, root: root)
+        HStack(spacing: 6) {
+            Image(systemName: ready ? "checkmark.circle.fill" : "music.note")
+                .foregroundStyle(ready ? Theme.music : Color.secondary)
+                .frame(width: 14)
+                .help(ready ? "Drumless version saved: opens instantly" : "Opens in a few seconds (drums are removed once, then saved)")
+            VStack(alignment: .leading, spacing: 1) {
+                Text(file.title).lineLimit(1).font(.system(size: 12.5))
+                if showDir && !file.dir.isEmpty { Text(file.dir).lineLimit(1).font(.system(size: 10.5)).foregroundStyle(.secondary) }
+            }
+            Spacer(minLength: 2)
+            Text((file.name as NSString).pathExtension.uppercased()).font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { model.playFolderFile(file, root: root) }
+    }
+}
+
+@MainActor
+struct FolderStatusLabel: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var folders: FolderLibrary
+    var body: some View {
+        Group {
+            if let p = model.prefetching {
+                Text("Preparing next: \(p)").lineLimit(1)
+            } else {
+                Text("\(folders.roots.reduce(0) { $0 + $1.files.count }) songs")
+            }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
     }
 }

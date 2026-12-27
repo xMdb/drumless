@@ -25,11 +25,13 @@ enum AudioFileLoader {
         return (try? await asset.load(.hasProtectedContent)) ?? false
     }
 
-    static func load(_ url: URL, progress: (Double) -> Void = { _ in }) throws -> PCMStereo {
+    /// `maxSeconds`: stop after this much audio (for short samples; nil = the whole file).
+    static func load(_ url: URL, maxSeconds: Double? = nil, progress: (Double) -> Void = { _ in }) throws -> PCMStereo {
         let file: AVAudioFile
         do { file = try AVAudioFile(forReading: url) } catch { throw AudioLoadError.unreadable(error.localizedDescription) }
         let format = file.processingFormat
-        let total = Int(file.length)
+        var total = Int(file.length)
+        if let m = maxSeconds { total = min(total, Int(m * format.sampleRate)) }
         if total <= 0 { throw AudioLoadError.empty }
         let channels = Int(format.channelCount)
         let chunk: AVAudioFrameCount = 1 << 16
@@ -37,7 +39,7 @@ enum AudioFileLoader {
         var left = [Float](), right = [Float]()
         left.reserveCapacity(total)
         right.reserveCapacity(total)
-        while file.framePosition < file.length {
+        while file.framePosition < file.length && left.count < total {
             do { try file.read(into: buffer, frameCount: chunk) } catch { throw AudioLoadError.unreadable(error.localizedDescription) }
             let n = Int(buffer.frameLength)
             if n == 0 { break }
@@ -51,6 +53,7 @@ enum AudioFileLoader {
             progress(Double(left.count) / Double(max(total, 1)))
         }
         if left.isEmpty { throw AudioLoadError.empty }
+        if left.count > total { left.removeLast(left.count - total); right.removeLast(right.count - total) }
         let sr = format.sampleRate
         if abs(sr - Spec.sampleRate) > 0.5 {
             let rs = StreamingResampler(inputRate: sr, outputRate: Spec.sampleRate, channels: 2)

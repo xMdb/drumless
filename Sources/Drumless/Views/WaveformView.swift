@@ -15,9 +15,7 @@ struct WaveformView: View {
                     .equatable()
                 GridCanvas(beats: model.beatMarks, bars: model.barMarks, duration: model.duration,
                            loopA: model.loopA, loopB: model.loopB, loopOn: model.loopEnabled)
-                // playhead
-                let x = model.duration > 0 ? CGFloat(model.position / model.duration) * w : 0
-                Rectangle().fill(Color.white).frame(width: 2, height: h).offset(x: x - 1)
+                Playhead(clock: model.clock, duration: model.duration, width: w, height: h)
                 if let hx = hover.value, model.duration > 0 {
                     Rectangle().fill(Color.white.opacity(0.25)).frame(width: 1, height: h).offset(x: hx)
                     Text(formatTime(Double(hx / max(w, 1)) * model.duration))
@@ -47,6 +45,19 @@ struct WaveformView: View {
         .background(RoundedRectangle(cornerRadius: 12).fill(Color.black.opacity(0.35)))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.panelStroke))
+    }
+}
+
+/// The playhead line: the only part of the waveform that moves while playing.
+@MainActor
+struct Playhead: View {
+    @ObservedObject var clock: PlaybackClock
+    let duration: Double
+    let width: CGFloat
+    let height: CGFloat
+    var body: some View {
+        let x = duration > 0 ? CGFloat(min(max(clock.position / duration, 0), 1)) * width : 0
+        Rectangle().fill(Color.white).frame(width: 2, height: height).offset(x: x - 1)
     }
 }
 
@@ -155,8 +166,17 @@ struct LiveStripView: View {
 struct BeatLights: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
-        let n = max(1, min(12, model.metronome.beatsPerBar))
-        let current = model.currentBeatInBar
+        BeatLightRow(clock: model.clock, beatsPerBar: model.metronome.beatsPerBar)
+    }
+}
+
+@MainActor
+private struct BeatLightRow: View {
+    @ObservedObject var clock: PlaybackClock
+    let beatsPerBar: Int
+    var body: some View {
+        let n = max(1, min(12, beatsPerBar))
+        let current = clock.beatInBar
         HStack(spacing: 14) {
             ForEach(0..<n, id: \.self) { i in
                 Circle()
