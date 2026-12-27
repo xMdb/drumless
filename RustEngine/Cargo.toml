@@ -1,0 +1,20 @@
+[package]
+name = "drumless_engine"
+version = "1.0.0"
+edition = "2021"
+description = "Real-time drum-removal DSP engine for Drumless (STFT, mask averaging, overlap-add, resampling, beat features)"
+license = "MIT"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+doctest = false
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false
+
+[profile.dev]
+panic = "abort"
