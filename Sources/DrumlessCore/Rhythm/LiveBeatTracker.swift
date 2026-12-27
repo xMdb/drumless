@@ -38,6 +38,17 @@ public final class LiveBeatTracker {
     private var downbeatVotes: [Int] = []
     private var voteSince = 0.0
     private var lastAnalysisFrame = Int.min / 2
+    /// Stream time the analysis starts from: the song's start, or after a tempo change, shortly
+    /// before it, so the old tempo doesn't hold the analysis back.
+    private var segmentStart: Double?
+    /// The probe: a tempo heard in the newest 10 s on their own that the click doesn't have.
+    private var probeStrikes = 0
+    private var probeBPM = 0.0
+    /// The tempo the analysis looks for once the probe has found one (until the click takes it).
+    private var changeTempo: Double?
+    private var changeTries = 0
+    private var segmentStartBeforeProbe: Double?
+    private var seenRelocks = 0
     /// Tapped / typed tempo: a straight grid that continues the count from the click being heard.
     private var manual: (bpm: Double, start: Int, times: [Double])?
     private var halfParity: Int?
@@ -108,6 +119,8 @@ public final class LiveBeatTracker {
         frames = 0; separatedFrames = 0; beatTimes = []
         lock.reset(); songStart = nil; downbeatIndex = nil; downbeatVotes = []
         lastAnalysisFrame = Int.min / 2; manual = nil; halfParity = nil; pendingGrid = nil
+        segmentStart = nil; probeStrikes = 0; probeBPM = 0; changeTempo = nil; changeTries = 0
+        segmentStartBeforeProbe = nil; seenRelocks = 0
         revision += 1
     }
 
@@ -137,7 +150,8 @@ public final class LiveBeatTracker {
     /// The verified grid in song time, ready to cache (nil until the grid and its downbeat are
     /// confirmed). `shift`: the listener's "Shift 1" correction, folded into the saved downbeat.
     public func verifiedTempo(shift: Int = 0) -> CachedTempo? {
-        guard lock.verified, lock.state == .final, fromSongStart, let s = songStart, lock.period > 0,
+        // a grid that changed tempo during the song isn't the song's tempo from its start
+        guard lock.verified, lock.state == .final, fromSongStart, let s = songStart, lock.period > 0, lock.relocks == 0,
               let di = downbeatIndex, !lock.grid.isEmpty else { return nil }
         let N = max(1, beatsPerBar)
         let g = lock.grid
@@ -208,11 +222,29 @@ public final class LiveBeatTracker {
         // in a held outro the tempo lock stays as it is (outros often slow down or fade, and a
         // re-lock there would also be saved as the song's tempo); the click is quiet anyway
         let inOutro = holdIntroOutro && outroStart.flatMap(stream).map { head > $0 } == true
-        let interval = Int((lock.state == .final && !lock.wantsFrequentAnalysis ? 2.0 : 0.5) * Spec.frameRate)
+        let probing = probeStrikes > 0 || changeTempo != nil
+        let interval = Int((lock.state == .final && !lock.wantsFrequentAnalysis && !probing ? 2.0 : 0.5) * Spec.frameRate)
         if !inOutro && F - lastAnalysisFrame >= interval && F >= Int(2.0 * Spec.frameRate) {
             lastAnalysisFrame = F
             beatTimes = analyzeBeats(head: head)
+            if changeTempo != nil {
+                // the probe heard a new tempo: re-lock to the beats analysed at it, or give up
+                // after 3 s if they don't confirm it
+                changeTries += 1
+                if lock.changeNow(beats: beatTimes, head: head) || changeTries >= 6 {
+                    if lock.relocks == seenRelocks { segmentStart = segmentStartBeforeProbe }
+                    changeTempo = nil; changeTries = 0
+                }
+            }
             lock.update(beats: beatTimes, head: head, freezeBefore: freeze, follow: follow)
+            if lock.relocks != seenRelocks {
+                // a tempo change: analyse from just before it from now on
+                seenRelocks = lock.relocks
+                if Self.debug { print(String(format: "LIVEDBG change (%@) at %.1f s: now %.2f BPM", lock.lastChangeKind as NSString, head, lock.bpm ?? 0)) }
+                let base = songStart ?? 0
+                segmentStart = max(base, (lock.lastChangeAt ?? head) - 8)
+                probeStrikes = 0
+            }
             if Self.debug {
                 let e = lock.lastEstimate
                 print(String(format: "LIVEDBG head %.1f from %.1f beats %d state %@ bpm %.2f est %@", head, introHeldUntil ?? -1, beatTimes.count,
@@ -290,9 +322,10 @@ public final class LiveBeatTracker {
 
     private func analyzeBeats(head: Double) -> [Double] {
         let F = frames
+        let from = max(songStart ?? 0, (segmentStart ?? songStart ?? 0) - 1)
         let startFrame: Int = {
-            guard let s = songStart else { return 0 }
-            return max(0, Int((s * Spec.sampleRate + Double(Spec.nFFT / 2)) / Double(Spec.hop)) - 2)
+            guard songStart != nil else { return 0 }
+            return max(0, Int((from * Spec.sampleRate + Double(Spec.nFFT / 2)) / Double(Spec.hop)) - 2)
         }()
         let W = F - startFrame
         guard W >= Int(1.5 * Spec.frameRate) else { return [] }
@@ -306,7 +339,9 @@ public final class LiveBeatTracker {
             for i in 0..<S { env[i] += d[i] }
         }
         let est: (bpm: Double, lag: Double)
-        if lock.period > 0 {
+        if let c = changeTempo {
+            est = BeatTracker.estimateTempoMetrical(env, startBPM: c, stdOctaves: 0.05)
+        } else if lock.period > 0 {
             est = BeatTracker.estimateTempoMetrical(env, startBPM: 60 / lock.period, stdOctaves: 0.1)
         } else if let p = prior?.bpm {
             est = BeatTracker.estimateTempoMetrical(env, startBPM: p, stdOctaves: priorConfident ? 0.06 : 0.15)
@@ -314,12 +349,57 @@ public final class LiveBeatTracker {
             est = BeatTracker.estimateTempoMetrical(env)
         }
         lock.noteAnalysisTempo(est.bpm)
+        probe(env, head: head, analysedFrom: from)
         let (bf, _) = BeatTracker.track(env, period: est.lag)
         guard bf.count >= 2 else { return [] }
         // the final DP beat (no successor) and the last 0.4 s are unreliable
         let refined = BeatTracker.refine(env, beats: bf).dropLast().map { BeatTracker.frameToSeconds($0 + Double(startFrame)) }
         let s0 = (songStart ?? -1) - 0.05
         return refined.filter { $0 >= s0 && $0 <= head - 0.4 }
+    }
+
+    /// A big tempo change late in a song: the analysis of everything since the last change is
+    /// dominated by the old tempo, and its beats follow the old tempo through the new part, so
+    /// the click would never re-lock. The probe estimates the tempo of the newest 10 s on their
+    /// own; when four analyses in a row agree on a tempo that isn't the click's or a simple
+    /// relative of it (half, double, 2:3, 3:4), the analysis restarts 10 s back, looking for that
+    /// tempo, and the click re-locks once the beats confirm it.
+    private func probe(_ env: [Double], head: Double, analysedFrom: Double) {
+        guard changeTempo == nil, lock.state != .listening, lock.period > 0, manual == nil, head - analysedFrom >= 24 else { probeStrikes = 0; return }
+        let tail = Array(env.suffix(Int(10 * Spec.frameRate)))
+        let bpm = 60 / lock.period
+        let r = BeatTracker.estimateTempoMetrical(tail, startBPM: bpm, stdOctaves: 0.5)
+        let ratio = r.bpm / bpm
+        let related = [0.5, 2.0 / 3, 0.75, 1, 4.0 / 3, 1.5, 2].contains { abs(ratio / $0 - 1) < 0.03 }
+        if Self.debug && ProcessInfo.processInfo.environment["DL_PROBE_DEBUG"] != nil { print(String(format: "LIVEDBG probe %.1f s: newest 10 s %.2f BPM (click %.2f)%@", head, r.bpm, bpm, related ? " related" : "")) }
+        if !related && (probeStrikes == 0 || abs(r.bpm / probeBPM - 1) < 0.02) {
+            probeStrikes += 1
+            probeBPM = r.bpm
+        } else {
+            probeStrikes = 0
+        }
+        if probeStrikes >= 4 {
+            probeStrikes = 0
+            // The onsets must agree. A real change: the click's tempo fitted the music well before
+            // and fits it badly now, and the new tempo fits clearly better. Scores are the mean
+            // onset strength on a grid at its best phase over 8 s. Measured on real songs joined
+            // at a tempo change, the click's fit fell to 0.12 of what it was and the new tempo fit
+            // 1.7 to 2.6 times better; on a fast song without a change (a short window pointing
+            // 5 % off) the click's fit was as good as before or better.
+            let w = Int(8 * Spec.frameRate)
+            let recent = Array(env.suffix(w))
+            let sNew = BeatTracker.gridScore(recent, period: 60 / probeBPM), sOld = BeatTracker.gridScore(recent, period: lock.period)
+            var sBefore = 0.0   // the click's best fit 16 to 40 s ago (a quiet break mustn't decide)
+            for k in 2...4 where env.count >= (k + 1) * w {
+                sBefore = max(sBefore, BeatTracker.gridScore(Array(env[(env.count - (k + 1) * w)..<(env.count - k * w)]), period: lock.period))
+            }
+            if Self.debug { print(String(format: "LIVEDBG probe at %.1f s: %.2f BPM (click %.2f): grid score new %.3f old %.3f, old tempo 16-40 s ago %.3f", head, probeBPM, 60 / lock.period, sNew, sOld, sBefore)) }
+            guard sNew >= 1.3 * sOld, sOld <= 0.5 * sBefore else { return }
+            changeTempo = probeBPM
+            changeTries = 0
+            segmentStartBeforeProbe = segmentStart
+            segmentStart = max(songStart ?? 0, head - 10)
+        }
     }
 
     /// Decide which grid beats are bar lines, once. The grid beats themselves are scored (so the

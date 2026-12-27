@@ -58,12 +58,15 @@ extension AppModel {
         var p = try prepareStems(url: url, model: model, metadataBPM: tag, title: title, cancelled: cancelled, report: report)
         // the song map: saved, or analysed now from the stems (and saved)
         if let store = structures, let key = structureKey {
-            if let saved = store.get(key) {
-                p.structure = saved
+            let saved = store.get(key)
+            if let s = saved, (s.analysisVersion ?? 1) >= StructureAnalyzer.version {
+                p.structure = s
             } else {
+                // none yet, or made by an older analysis: map again, keeping your edits
                 if cancelled() { throw SeparationError.cancelled }
                 report(0.97, "Finding the song's parts…")
-                let s = analyzeStructure(track: p.track, analysis: p.analysis, beatsPerBar: p.analysis.beatsPerBar, duration: p.track.drumless.duration)
+                var s = analyzeStructure(track: p.track, analysis: p.analysis, beatsPerBar: p.analysis.beatsPerBar, duration: p.track.drumless.duration)
+                if let old = saved { s = s.keepingEdits(of: old) }
                 store.set(key, s)
                 p.structure = s
             }

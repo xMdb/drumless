@@ -25,10 +25,15 @@ public enum StructureAnalyzer {
     /// Log-score cost of a tempo change in the Viterbi path.
     static let changeCost = 6.0
 
+    /// Bumped when the analysis improves, so saved maps of files are made again (keeping your
+    /// edits). 2: small tempo steps between sections (`splitSteps`).
+    public static let version = 2
+
     public static func analyze(_ f: RhythmFeatures, analysis a: BeatAnalysis, beatsPerBar: Int, duration: Double) -> SongStructure {
         let env = envelope(f)
         let N = max(1, beatsPerBar)
         var s = SongStructure(duration: duration)
+        s.analysisVersion = version
         s.tempo = tempoMap(env: env, features: f, analysis: a, beatsPerBar: N, duration: duration)
         let bars = barStarts(s.tempo, duration: duration)
         let feats = barFeatures(f, bars: bars, duration: duration)
@@ -138,7 +143,59 @@ public enum StructureAnalyzer {
         }
     }
 
+    /// The tempo map: big changes from the tempogram path (`coarseTempoMap`), then each segment
+    /// split where its beats keep a slightly different tempo for at least 8 bars (`splitSteps`).
     static func tempoMap(env: [Double], features f: RhythmFeatures, analysis a: BeatAnalysis, beatsPerBar N: Int, duration: Double) -> [TempoSegment] {
+        let split = splitSteps(coarseTempoMap(env: env, features: f, analysis: a, beatsPerBar: N, duration: duration),
+                               env: env, features: f, beatsPerBar: N, duration: duration)
+        return refineChanges(split, env: env, duration: duration)
+    }
+
+    /// Places each big tempo change (3 % or more) again, now that both sides have their own exact
+    /// grid: the time where the old grid's beats stop and the new grid's beats start to match the
+    /// onsets best, within 1.5 bars, on a bar line of the new grid. (The first placement used the
+    /// grids of whole tempogram runs, which a small step inside a run can pull off by half a bar.)
+    static func refineChanges(_ segs: [TempoSegment], env: [Double], duration: Double) -> [TempoSegment] {
+        guard segs.count > 1 else { return segs }
+        var out = segs
+        func envAt(_ t: Double) -> Double {
+            let i = Int(frameOf(t).rounded())
+            return i >= 0 && i < env.count ? env[i] : 0
+        }
+        func beats(_ s: TempoSegment, _ a: Double, _ b: Double) -> [Double] {
+            guard let bpm = s.bpm else { return [] }
+            let p = 60 / bpm
+            var k = ((a - s.barLine) / p).rounded(.up), r: [Double] = []
+            while true { let t = s.barLine + k * p; if t >= b { break }; r.append(t); k += 1 }
+            return r
+        }
+        for i in 1..<out.count {
+            guard let pb = out[i - 1].bpm, let nb = out[i].bpm, abs(nb / pb - 1) >= 0.03 else { continue }
+            let next = i + 1 < out.count ? out[i + 1].start : duration
+            let bar = 240 / nb
+            let lo = max(out[i - 1].start + 1, out[i].start - 1.5 * bar), hi = min(next - 1, out[i].start + 1.5 * bar)
+            guard hi > lo else { continue }
+            let a0 = max(0, Int(frameOf(lo))), b0 = min(env.count, Int(frameOf(hi)))
+            guard b0 > a0 else { continue }
+            let mean = env[a0..<b0].reduce(0, +) / Double(b0 - a0)
+            var bestT = out[i].start, bestScore = -Double.infinity
+            var t = lo
+            while t <= hi {
+                let sc = beats(out[i - 1], lo, t).reduce(0) { $0 + envAt($1) - mean } + beats(out[i], t, hi).reduce(0) { $0 + envAt($1) - mean }
+                if sc > bestScore { bestScore = sc; bestT = t }
+                t += 0.05
+            }
+            // the first beat of the new grid at or after that time, moved to a bar line within a beat
+            let p = 60 / nb, n = Double(out[i].beatsPerBar)
+            var start = out[i].barLine + ((bestT - out[i].barLine) / p - 0.02).rounded(.up) * p
+            let nearestBar = out[i].barLine + ((start - out[i].barLine) / (p * n)).rounded() * p * n
+            if abs(nearestBar - start) <= p * 1.01 { start = nearestBar }
+            if start > out[i - 1].start + 1 && start < next - 1 { out[i].start = start }
+        }
+        return out
+    }
+
+    static func coarseTempoMap(env: [Double], features f: RhythmFeatures, analysis a: BeatAnalysis, beatsPerBar N: Int, duration: Double) -> [TempoSegment] {
         let single: [TempoSegment] = {
             let st = MetronomeBuilder.stabilizedBeats(a)
             guard !st.beats.isEmpty else { return [TempoSegment(start: 0, bpm: a.bpm > 0 ? a.bpm : nil, beatsPerBar: N, barLine: a.gridOrigin)] }
@@ -203,6 +260,11 @@ public enum StructureAnalyzer {
             let a0 = max(0, Int(frameOf(path[runs[i].first].center - window / 2)))
             let b0 = min(f.frames, Int(frameOf(path[runs[i].last].center + window / 2)))
             runs[i].bpm = backbeatOctave(bpm, features: f, from: a0, to: b0)
+            // a run's tempo can also be a 2:3 or 3:4 relative of the real one (a dotted or
+            // syncopated part fits both): take the relative whose grid lands on clearly stronger
+            // onsets (after the octave, which this leaves alone)
+            runs[i].bpm = metricalRelative(runs[i].bpm!, env: env, from: max(0, Int(frameOf(path[runs[i].first].center - window / 2))),
+                                           to: min(env.count, Int(frameOf(path[runs[i].last].center + window / 2))))
         }
         // a corrected octave can make neighbours agree: they are one segment
         var joined: [Run] = []
@@ -297,6 +359,121 @@ public enum StructureAnalyzer {
             out.append(seg)
         }
         return out.count == 1 && out[0].bpm != nil ? single : out
+    }
+
+    /// The tempo, or the 3:2, 2:3, 4:3 or 3:4 relative of it whose grid hits the onsets of
+    /// env[a..<b] at least 15 % harder (half and double time are left to the backbeat rule).
+    static func metricalRelative(_ bpm: Double, env: [Double], from a: Int, to b: Int) -> Double {
+        let base = BeatTracker.windowedGridScore(env, from: a, to: b, period: 60 / bpm)
+        var best = bpm, bestScore = base * 1.15
+        for r in [1.5, 2.0 / 3, 4.0 / 3, 0.75] {
+            let x = bpm * r
+            guard x >= minBPM, x <= maxBPM else { continue }
+            let sc = BeatTracker.windowedGridScore(env, from: a, to: b, period: 60 / x)
+            if sc > bestScore { best = x; bestScore = sc }
+        }
+        return best
+    }
+
+    /// Smallest tempo step `splitSteps` keeps (0.4 %: 112.5 against 112.0 BPM), and the shortest
+    /// stretch at one tempo (8 bars).
+    static let minStep = 0.004
+    static let minPieceBars = 8
+
+    /// Splits segments whose tempo moves by a small, lasting step: sections a little apart in
+    /// tempo (a verse at 112.5 and a chorus at 111 BPM) are one run on the tempogram, whose
+    /// windows can't tell 1 % apart, but the beats can. Steps:
+    /// 1. Beats of the segment at its tempo, and its bar lines.
+    /// 2. The local period of every bar: a line through the beats of the 4 bars around it.
+    /// 3. The local periods split into pieces of at least 8 bars at one tempo, by dynamic
+    ///    programming on the absolute deviation (robust against the odd bar a tracking slip
+    ///    spoils), with a cost per piece.
+    /// 4. Each piece gets its own grid; neighbours less than 0.4 % apart become one again.
+    /// A segment that stays one piece is returned unchanged.
+    static func splitSteps(_ segs: [TempoSegment], env: [Double], features f: RhythmFeatures, beatsPerBar N: Int, duration: Double) -> [TempoSegment] {
+        var out: [TempoSegment] = []
+        for (i, seg) in segs.enumerated() {
+            let end = i + 1 < segs.count ? segs[i + 1].start : duration
+            guard let bpm = seg.bpm else { out.append(seg); continue }
+            let p0 = 60 / bpm, barLen = p0 * Double(N)
+            guard end - seg.start >= Double(2 * minPieceBars) * barLen else { out.append(seg); continue }
+            let fa = max(0, Int(frameOf(seg.start))), fb = min(env.count, Int(frameOf(end)))
+            guard fb - fa > Int(8 * Spec.frameRate) else { out.append(seg); continue }
+            let slice = Array(env[fa..<fb])
+            let (bf, _) = BeatTracker.track(slice, period: BeatTracker.bpmToLag(bpm))
+            let times = BeatTracker.refine(slice, beats: bf).map { BeatTracker.frameToSeconds($0 + Double(fa)) }
+            guard times.count >= 2 * minPieceBars * N else { out.append(seg); continue }
+            // beat 1: the beat nearest to the segment's first bar line
+            let m = ((max(seg.start, times[0]) - seg.barLine) / barLen).rounded(.up)
+            let firstBar = seg.barLine + m * barLen
+            let d0 = times.indices.min { abs(times[$0] - firstBar) < abs(times[$1] - firstBar) } ?? 0
+            let d = ((d0 % N) + N) % N
+            let barBeat = Array(stride(from: d, to: times.count - N + 1, by: N))   // first beat of each whole bar
+            let B = barBeat.count
+            guard B >= 2 * minPieceBars else { out.append(seg); continue }
+            // local period per bar (log): beats of bars j-1 ... j+2
+            var x = [Double](repeating: 0, count: B)
+            for j in 0..<B {
+                let a0 = barBeat[max(0, j - 1)], b0 = min(times.count, barBeat[min(B - 1, j + 2)] + N)
+                let ts = Array(times[a0..<b0])
+                let k = (0..<ts.count).map(Double.init)
+                let mk = k.reduce(0, +) / Double(k.count), mt = ts.reduce(0, +) / Double(ts.count)
+                var num = 0.0, den = 0.0
+                for q in 0..<ts.count { num += (k[q] - mk) * (ts[q] - mt); den += (k[q] - mk) * (k[q] - mk) }
+                x[j] = log(den > 0 && num > 0 ? num / den : p0)
+            }
+            // noise of the local periods, from bar-to-bar differences (a step barely moves it)
+            let diffs = (1..<B).map { abs(x[$0] - x[$0 - 1]) }
+            let noise = max(0.0004, 1.4826 * BeatTracker.median(diffs) / 2.0.squareRoot())
+            let penalty = 12 * noise
+            func cost(_ a: Int, _ b: Int) -> Double {
+                let med = BeatTracker.median(Array(x[a..<b]))
+                return x[a..<b].reduce(0) { $0 + abs($1 - med) }
+            }
+            // best[j]: cheapest split of bars 0..<j
+            let L = minPieceBars
+            var best = [Double](repeating: .infinity, count: B + 1), from = [Int](repeating: -1, count: B + 1)
+            best[0] = 0
+            for j in stride(from: L, through: B, by: 1) {
+                for a in stride(from: 0, through: j - L, by: 1) where best[a] < .infinity {
+                    if a > 0 && a < L { continue }
+                    let c = best[a] + cost(a, j) + penalty
+                    if c < best[j] { best[j] = c; from[j] = a }
+                }
+            }
+            guard best[B] < .infinity else { out.append(seg); continue }
+            var cuts: [Int] = []   // first bar of each piece
+            var j = B
+            while j > 0 { let a = from[j]; guard a >= 0 else { break }; cuts.append(a); j = a }
+            cuts.reverse()
+            guard cuts.count > 1 else { out.append(seg); continue }
+            // a grid per piece; neighbours closer than the smallest step join
+            struct Piece { var firstBar: Int; var lastBar: Int; var origin: Double; var period: Double }
+            func fit(_ a: Int, _ b: Int) -> Piece {
+                let lo = barBeat[a], hi = b < B ? barBeat[b] : times.count
+                let (o, p) = BeatTracker.fitGrid(Array(times[lo..<hi]))
+                return Piece(firstBar: a, lastBar: b, origin: o, period: p > 0 ? p : p0)
+            }
+            var pieces: [Piece] = []
+            for (q, a) in cuts.enumerated() { pieces.append(fit(a, q + 1 < cuts.count ? cuts[q + 1] : B)) }
+            var joined = true
+            while joined && pieces.count > 1 {
+                joined = false
+                for q in 1..<pieces.count where abs(pieces[q].period / pieces[q - 1].period - 1) < minStep {
+                    pieces[q - 1] = fit(pieces[q - 1].firstBar, pieces[q].lastBar)
+                    pieces.remove(at: q)
+                    joined = true
+                    break
+                }
+            }
+            guard pieces.count > 1 else { out.append(seg); continue }
+            for (q, pc) in pieces.enumerated() {
+                let tb = times[barBeat[pc.firstBar]]
+                let bar = pc.origin + ((tb - pc.origin) / pc.period).rounded() * pc.period
+                out.append(TempoSegment(start: q == 0 ? seg.start : bar, bpm: 60 / pc.period, beatsPerBar: seg.beatsPerBar, barLine: bar))
+            }
+        }
+        return out
     }
 
     /// Kick and snare evidence per frame, from the drum bands: a kick puts more new energy below

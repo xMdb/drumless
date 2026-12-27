@@ -218,6 +218,11 @@ public final class SongGridLock {
     private var stateSince = 0.0
     private var driftStrikes = 0
     private var changeStrikes = 0
+    private var stepStrikes = 0
+    private var stepCandidate = 0.0
+    /// Capture-head time of the newest tempo change (re-lock or step), if any, and what it was.
+    public private(set) var lastChangeAt: Double?
+    public private(set) var lastChangeKind = ""
     private var cacheChecked = false
     private var gridStart: Double = 0
     /// Beats before this belong to an earlier grid (before a re-lock) and aren't used for tracking.
@@ -236,12 +241,13 @@ public final class SongGridLock {
         return Self.octaveVariants(pb).prefix(3).contains { abs($0 / (60 / period) - 1) < 0.02 }
     }
     /// Something looks off (possible drift or tempo change): analyse more often than usual.
-    public var wantsFrequentAnalysis: Bool { changeStrikes > 0 || driftStrikes > 0 }
+    public var wantsFrequentAnalysis: Bool { changeStrikes > 0 || driftStrikes > 0 || stepStrikes > 0 }
 
     public func reset() {
         state = .listening; period = 0; grid = []; frozenCount = 0; relocks = 0; endTime = nil
         fromCache = false; verified = false; lastEstimate = nil; pendingShift = 0; shiftPerBeat = 0.002; driftStrikes = 0
         changeStrikes = 0; cacheChecked = false; trackFrom = -.infinity
+        stepStrikes = 0; stepCandidate = 0; lastChangeAt = nil
         tempoReadings = []; analysisTempo = nil; analysisTempoStable = false
         revision += 1
     }
@@ -365,13 +371,13 @@ public final class SongGridLock {
     /// Re-lock to a new tempo/phase without breaking the count: the next beat comes one new
     /// period after the last frozen one and the phase difference is taken up over about four beats
     /// (a real tempo change, so a quick move is wanted, but never an extra or a missing beat).
-    private func relockRebuild(period p: Double, origin: Double, head: Double) {
+    private func relockRebuild(period p: Double, origin: Double, head: Double, overBeats: Double = 4, shift: Double? = nil) {
         if frozenCount > 0, let last = grid.prefix(frozenCount).last {
             period = p
             grid.removeSubrange(frozenCount...)
-            let d = Self.offset(of: origin, period: p, from: last + p)
+            let d = shift ?? Self.offset(of: origin, period: p, from: last + p)
             pendingShift = d
-            shiftPerBeat = max(0.002, abs(d) / 4)
+            shiftPerBeat = max(0.002, abs(d) / overBeats)
             revision += 1
             extend(head: head)
         } else {
@@ -579,6 +585,7 @@ public final class SongGridLock {
             }
         }
         if follow { trackSmooth(b, head, strict: true) }
+        if follow && step(b, head) { return }
         // a real tempo change: the beats stop fitting the click closely, and the newest ones agree on
         // another tempo (an off-beat stretch or a double-time feel is not a change)
         let close = b.filter { $0 > head - 8 && $0 < head - 0.4 }
@@ -595,16 +602,91 @@ public final class SongGridLock {
             let octave = Self.octaveVariants(1).contains { abs(ratio / $0 - 1) < 0.04 }
             let newFit = close.filter { t in abs(Self.offset(of: t, period: e.period, from: e.origin)) < 0.12 * e.period }.count
             if !octave && abs(ratio - 1) > 0.04 && Double(newFit) >= 0.75 * Double(close.count) {
-                relocks += 1
-                changeStrikes = 0
-                driftStrikes = 0
-                verified = false
-                fromCache = false
-                state = .provisional
-                stateSince = head
-                relockRebuild(period: e.period, origin: e.origin, head: head)
+                relock(to: e, head: head)
             }
         }
+    }
+
+    private func relock(to e: ConstantGridEstimate, head: Double) {
+        relocks += 1
+        changeStrikes = 0
+        driftStrikes = 0
+        stepStrikes = 0
+        verified = false
+        fromCache = false
+        state = .provisional
+        stateSince = head
+        lastChangeAt = head
+        lastChangeKind = "re-lock"
+        relockRebuild(period: e.period, origin: e.origin, head: head)
+    }
+
+    /// The newest beats were analysed at a new tempo heard by the caller (a big change late in a
+    /// song, which the whole-song analysis can't follow): re-lock to them now if they keep a
+    /// constant tempo at least 4 % away from the click's (not a half, double or 3:2 of it).
+    @discardableResult
+    public func changeNow(beats b: [Double], head: Double) -> Bool {
+        guard state != .listening, period > 0 else { return false }
+        let close = b.filter { $0 > head - 8 && $0 < head - 0.4 }
+        guard close.count >= 8, let e = ConstantGridAnalyzer.estimate(close, minRegionBeats: 8), e.constant, e.rms <= 0.03 else { return false }
+        let ratio = e.period / period
+        let related = Self.octaveVariants(1).contains { abs(ratio / $0 - 1) < 0.04 }
+        let newFit = close.filter { t in abs(Self.offset(of: t, period: e.period, from: e.origin)) < 0.12 * e.period }.count
+        guard !related, Double(newFit) >= 0.75 * Double(close.count) else { return false }
+        relock(to: e, head: head)
+        lastChangeKind = "probe"
+        extend(head: head)
+        return true
+    }
+
+    /// A lasting small tempo step (0.4 % to 4 %): sections recorded at slightly different tempos,
+    /// such as a verse at 112.5 and a chorus at 111 BPM. The click can't follow that by nudging
+    /// its phase, so when the newest 6 s of beats keep one tempo that differs from the click's by
+    /// more than six standard errors, two analyses in a row, the click moves to it, continuing
+    /// the count. Returns true if it moved.
+    static let debugSteps = ProcessInfo.processInfo.environment["DL_STEP_DEBUG"] != nil
+    private func step(_ b: [Double], _ head: Double) -> Bool {
+        let recent = b.filter { $0 > head - 6.8 && $0 < head - 0.4 }
+        let est = recent.count >= 10 ? ConstantGridAnalyzer.estimate(recent, minRegionBeats: 10) : nil
+        if Self.debugSteps, est == nil || !(est!.constant) || est!.rms > 0.02 || est!.regionEnd < head - 1.5 {
+            print(String(format: "STEPDBG %.1f s: no clean region (%d beats, %@)", head, recent.count, est.map { String(format: "constant %d rms %.0f ms end %.1f", $0.constant ? 1 : 0, $0.rms * 1000, $0.regionEnd) } ?? "none"))
+        }
+        guard let e = est, e.constant, e.rms <= 0.02, e.regionBeats >= 10, e.regionEnd >= head - 1.5 else { stepStrikes = 0; return false }
+        // the step at the click's octave
+        guard let p = Self.octaveVariants(60 / e.period).map({ 60 / $0 }).min(by: { abs($0 / period - 1) < abs($1 / period - 1) }) else { return false }
+        let dev = p / period - 1
+        let scale = p / e.period
+        let significant = abs(p - period) > 6 * e.periodSE * scale
+        // Since the step the beats have drifted away from the click, ahead of it if the new tempo
+        // is faster and behind it if slower: take the phase difference in that direction (by
+        // now it can be most of a beat), so the count neither gains nor loses a beat.
+        guard frozenCount > 0, frozenCount <= grid.count else { stepStrikes = 0; return false }
+        let next = grid[frozenCount - 1] + p
+        var shift = Self.offset(of: e.origin, period: p, from: next)
+        if dev < 0 && shift > 0.25 * p { shift -= p }   // faster: the beats come earlier
+        if dev > 0 && shift < -0.25 * p { shift += p }  // slower: the beats come later
+        let plausible = abs(shift) <= 0.75 * p
+        if Self.debugSteps { print(String(format: "STEPDBG %.1f s: %.2f BPM vs click %.2f (%.2f%%, %.1f SE), region %d beats rms %.0f ms, shift %.0f ms", head, 60 / p, 60 / period, 100 * dev, abs(p - period) / max(1e-9, e.periodSE * scale), e.regionBeats, e.rms * 1000, shift * 1000)) }
+        if plausible && abs(dev) >= 0.004 && abs(dev) < 0.04 && significant && (stepStrikes == 0 || abs(p / stepCandidate - 1) < 0.005) {
+            stepStrikes += 1
+            stepCandidate = p
+        } else {
+            stepStrikes = 0
+            return false
+        }
+        guard stepStrikes >= 2 else { return false }
+        stepStrikes = 0
+        relocks += 1
+        changeStrikes = 0
+        driftStrikes = 0
+        verified = false
+        fromCache = false
+        lastChangeAt = head
+        lastChangeKind = "step"
+        // stays final: the count goes on, the new tempo starts after the frozen beats, and the
+        // phase the click has drifted by is taken up over six beats
+        relockRebuild(period: p, origin: e.origin, head: head, overBeats: 6, shift: shift)
+        return true
     }
 }
 

@@ -67,9 +67,16 @@ struct Options {
     var seconds: Double? = nil
 }
 
+/// Songs joined end to end (CONCAT mode), by name: audio, masks.
+var preloaded: [String: ([Float], [Float], [UInt8])] = [:]
+
 func run(_ name: String, _ o: Options) -> RunResult {
-    let (l, r) = loadF32("\(corpus)/\(name).f32")
-    let maskData = [UInt8](FileManager.default.contents(atPath: "\(corpus)/\(name).mask")!)
+    let (l, r): ([Float], [Float])
+    let maskData: [UInt8]
+    if let p = preloaded[name] { (l, r, maskData) = p } else {
+        (l, r) = loadF32("\(corpus)/\(name).f32")
+        maskData = [UInt8](FileManager.default.contents(atPath: "\(corpus)/\(name).mask")!)
+    }
     // the app's Standard layout unless LAYOUT says otherwise (high, old)
     let layout: LiveEngine.Layout = {
         switch ProcessInfo.processInfo.environment["LAYOUT"] ?? "standard" {
@@ -262,6 +269,39 @@ func report(_ r: RunResult, ref: Ref?, beatsPerBar: Int) -> (line: String, bad: 
 }
 
 // MARK: - main
+
+/// CONCAT="a:100,b:40": the first 100 s of song a, then the first 40 s of song b, played as one
+/// song with a tempo change, scored per part against the reference beats.
+if let spec = ProcessInfo.processInfo.environment["CONCAT"] {
+    var l: [Float] = [], r: [Float] = [], m: [UInt8] = []
+    var parts: [(name: String, start: Double, end: Double, ref: Ref)] = []
+    for item in spec.split(separator: ",") {
+        let kv = item.split(separator: ":"); let nm = String(kv[0]); let secs = Double(kv[1])!
+        let (a, b) = loadF32("\(corpus)/\(nm).f32")
+        let mk = [UInt8](FileManager.default.contents(atPath: "\(corpus)/\(nm).mask")!)
+        let frames = min(Int(secs * Spec.sampleRate) / Spec.hop, mk.count / (2 * 1536), a.count / Spec.hop)
+        let start = Double(l.count) / Spec.sampleRate
+        l += a.prefix(frames * Spec.hop); r += b.prefix(frames * Spec.hop); m += mk.prefix(frames * 2 * 1536)
+        let ref = try! JSONDecoder().decode(Ref.self, from: FileManager.default.contents(atPath: "\(corpus)/\(nm).mad.json")!)
+        parts.append((nm, start, Double(l.count) / Spec.sampleRate, ref))
+    }
+    preloaded["concat"] = (l, r, m)
+    var o = Options()
+    if ProcessInfo.processInfo.environment["REFPRIOR"] != nil { o.prior = .bpm(parts[0].ref.bpm) }
+    let res = run("concat", o)
+    print("CONCAT \(spec): relocks \(res.relocks), first click \(res.firstClick.map { String(format: "%.1f s", $0) } ?? "none")")
+    for p in parts {
+        let truth = p.ref.beats.map { $0 + p.start }.filter { $0 < p.end }
+        let heard = res.heard.map(\.t).filter { $0 >= p.start + 10 && $0 < p.end - 1 }
+        var ok = 0
+        for t in heard where (truth.map { abs($0 - t) }.min() ?? 1) < 0.06 { ok += 1 }
+        let iv = zip(heard.dropFirst(), heard).map { $0 - $1 }
+        let bpm = iv.isEmpty ? 0 : 60 / median(iv)
+        print(String(format: "  %@ (%.0f-%.0f s, ref %.2f BPM): click %.2f BPM, %.0f%% of clicks within 60 ms of a beat (from 10 s into the part)",
+                     p.name as NSString, p.start, p.end, p.ref.bpm, bpm, 100 * Double(ok) / Double(max(1, heard.count))))
+    }
+    exit(0)
+}
 
 let args = CommandLine.arguments
 let names: [String] = {

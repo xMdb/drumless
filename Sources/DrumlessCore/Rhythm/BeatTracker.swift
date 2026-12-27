@@ -245,6 +245,40 @@ public enum BeatTracker {
     }
 
     /// Least-squares straight line through beat times with outlier rejection → (t0, period).
+    /// How well a constant grid of `period` seconds fits an onset envelope: the mean onset
+    /// strength on its beats (each beat taking the strongest of 3 frames), at the best phase.
+    public static func gridScore(_ env: [Double], period: Double) -> Double {
+        let L = period * Spec.frameRate
+        guard L >= 2, env.count > Int(2 * L) else { return 0 }
+        var best = 0.0
+        var phase = 0.0
+        while phase < L {
+            var sum = 0.0, n = 0
+            var x = phase
+            while Int(x.rounded()) + 1 < env.count {
+                let i = Int(x.rounded())
+                sum += max(env[max(0, i - 1)], env[i], env[i + 1]); n += 1
+                x += L
+            }
+            if n > 0 { best = max(best, sum / Double(n)) }
+            phase += 1
+        }
+        return best
+    }
+
+    /// `gridScore` averaged over 8 s windows of env[from..<to] (each window at its own best
+    /// phase, so a tempo a little off still scores well over a long stretch).
+    public static func windowedGridScore(_ env: [Double], from a: Int, to b: Int, period: Double) -> Double {
+        let w = Int(8 * Spec.frameRate)
+        var start = max(0, a), total = 0.0, n = 0
+        while start + w / 2 < min(b, env.count) {
+            let end = min(min(b, env.count), start + w)
+            total += gridScore(Array(env[start..<end]), period: period); n += 1
+            start += w
+        }
+        return n > 0 ? total / Double(n) : 0
+    }
+
     public static func fitGrid(_ times: [Double], iterations: Int = 3) -> (origin: Double, period: Double) {
         if times.count < 2 { return (times.first ?? 0, 0.5) }
         func lstsq(_ ks: [Double], _ ts: [Double]) -> (Double, Double) {

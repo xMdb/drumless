@@ -31,14 +31,15 @@ struct PlayerView: View {
             }
             SongMapBar()
             TransportView()
+            // the live (or practice) panel takes the room first; the metronome gets the rest
             HStack(alignment: .top, spacing: 12) {
-                MixPanel().frame(minWidth: 230, maxWidth: 300)
-                MetronomePanel().frame(minWidth: 380)
-                if model.mode == .live {
-                    LivePanel().frame(minWidth: 260, maxWidth: 330)
-                } else {
-                    PracticePanel().frame(minWidth: 260, maxWidth: 330)
+                MixPanel().frame(minWidth: 220, maxWidth: 260)
+                MetronomePanel().frame(minWidth: 320, maxWidth: .infinity)
+                Group {
+                    if model.mode == .live { LivePanel() } else { PracticePanel() }
                 }
+                .frame(minWidth: 340, maxWidth: 440)
+                .layoutPriority(1)
             }
             .frame(maxHeight: .infinity)
         }
@@ -100,6 +101,7 @@ struct BigTempoView: View {
     @EnvironmentObject var model: AppModel
     private var tempoCaption: String {
         if model.metronome.mode == .steady { return "BPM · steady" }
+        if let p = model.tempoPartText { return model.tempoPartBPM == nil ? "free time · \(p)" : "BPM · \(p)" }
         if model.mode == .live {
             let st = model.liveStatus
             if st.fromCache { return "BPM · saved for this song" }
@@ -109,7 +111,7 @@ struct BigTempoView: View {
     }
     private var tempoString: String {
         guard let bpm = model.displayBPM else { return "" }
-        if model.mode == .live, !model.liveStatus.final, model.metronome.mode != .steady { return String(format: "≈%.0f", bpm) }
+        if model.mode == .live, model.tempoPart == nil, !model.liveStatus.final, model.metronome.mode != .steady { return String(format: "≈%.0f", bpm) }
         return String(format: "%.1f", bpm)
     }
     private var emptyCaption: String { model.mode == .live ? "detecting tempo…" : "BPM" }
@@ -152,8 +154,9 @@ struct TransportView: View {
             Spacer()
             Toggle(isOn: $model.countIn) { Label("Count-in", systemImage: "4.circle") }
                 .toggleStyle(.button)
-                .help("Play one bar of clicks before the music starts")
-                .disabled(model.mode == .live)
+                .help(model.mode == .live
+                      ? "Play one bar of clicks before an Apple Music song starts from the top. It needs the song's saved tempo, so it works from the second play on, and it puts the song about a bar behind Music."
+                      : "Play one bar of clicks before the music starts")
             Toggle(isOn: $model.clickEnabled) { Label("Click", systemImage: "metronome") }
                 .toggleStyle(.button)
                 .help("Metronome on/off (M)")
@@ -239,10 +242,15 @@ struct MetronomePanel: View {
                     .help("Type a tempo and press Return")
                 Button { model.resetTempo() } label: { Image(systemName: "arrow.counterclockwise") }.help("Back to the detected tempo")
                 Menu {
-                    Button(model.displayBPM.map { String(format: "Save %.1f BPM as this song's tempo", $0) } ?? "Save as this song's tempo") {
-                        model.saveSongTempo()
+                    if model.mode == .offline, (model.structure?.tempo.count ?? 0) > 1 {
+                        // one saved tempo would flatten the parts: those are edited in the song map
+                        Text("This song has \(model.structure!.tempo.count) tempos. Change a part's tempo in the song map editor.")
+                    } else {
+                        Button(model.displayBPM.map { String(format: "Save %.1f BPM as this song's tempo", $0) } ?? "Save as this song's tempo") {
+                            model.saveSongTempo()
+                        }
+                        .disabled(model.displayBPM == nil)
                     }
-                    .disabled(model.displayBPM == nil)
                     if let o = model.songTempoOverride {
                         Button(String(format: "Forget this song's tempo (%.1f BPM)", o)) { model.forgetSongTempo() }
                     }
@@ -260,24 +268,27 @@ struct MetronomePanel: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .help("Follow locks the click to the song's tempo and beat, and follows a band that drifts. Steady plays an even grid at the tempo shown.")
-            HStack(spacing: 10) {
-                Picker("Beats/bar", selection: $model.metronome.beatsPerBar) {
-                    ForEach(1...12, id: \.self) { Text("\($0)").tag($0) }
+            // two rows, so the pickers fit the narrower metronome panel
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Picker("Beats/bar", selection: $model.metronome.beatsPerBar) {
+                        ForEach(1...12, id: \.self) { Text("\($0)").tag($0) }
+                    }
+                    .frame(width: 130)
+                    Picker("Clicks", selection: $model.metronome.subdivision) {
+                        Text("♩ beats").tag(1)
+                        Text("♪ 8ths").tag(2)
+                        Text("3 triplets").tag(3)
+                        Text("♬ 16ths").tag(4)
+                    }
+                    .frame(width: 150)
                 }
-                .frame(width: 130)
-                Picker("Clicks", selection: $model.metronome.subdivision) {
-                    Text("♩ beats").tag(1)
-                    Text("♪ 8ths").tag(2)
-                    Text("3 triplets").tag(3)
-                    Text("♬ 16ths").tag(4)
-                }
-                .frame(width: 150)
                 Picker("Sound", selection: $model.metronome.sound) {
                     ForEach(ClickSound.synthesized) { Text($0.label).tag($0) }
                     Divider()
                     Text(ClickSound.custom.label).tag(ClickSound.custom)
                 }
-                .frame(width: 160)
+                .frame(width: 200)
             }
             .controlSize(.small)
             if model.metronome.sound == .custom {
@@ -364,7 +375,10 @@ struct PracticePanel: View {
 @MainActor
 struct LivePanel: View {
     @EnvironmentObject var model: AppModel
-    static func tempoText(_ st: LiveStatus) -> String {
+    static func tempoText(_ st: LiveStatus, model: AppModel) -> String {
+        if let p = model.tempoPartText {
+            return model.tempoPartBPM.map { String(format: "%.1f BPM · song map, ", $0) + p } ?? "free time · song map, " + p
+        }
         guard let b = st.bpm, st.locked else { return "listening…" }
         if st.fromCache { return String(format: "%.1f BPM · saved", b) }
         if st.final { return String(format: "%.1f BPM · locked", b) }
@@ -382,14 +396,20 @@ struct LivePanel: View {
                     .font(.callout).foregroundStyle(.secondary).lineLimit(3)
                 LevelMeter(level: model.liveFinished ? 0 : st.inputLevel)
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
-                    StatRow(label: "Tempo", value: LivePanel.tempoText(st))
+                    StatRow(label: "Tempo", value: LivePanel.tempoText(st, model: model))
                     StatRow(label: "Tempo from", value: model.tempoSourceLabel.isEmpty ? "listening to the song" : model.tempoSourceLabel)
                     if let o = model.originalTempo {
                         GridRow {
                             Text("Original from").foregroundStyle(.secondary)
                             HStack(spacing: 6) {
                                 Text(o.label)
-                                if model.songTempoOverride.map({ abs($0 - o.bpm) > 0.05 }) ?? true, model.tempoSourceLabel != o.sources {
+                                if let parts = model.originalTempoParts {
+                                    if parts.contains(where: { model.structure?.tempo[$0].bpm.map { abs($0 - o.bpm) > 0.05 } ?? false }) {
+                                        Button(String(format: "Use %.1f for ", o.bpm) + (parts.count == 1 ? "part \(parts[0] + 1)" : "\(parts.count) parts")) { model.useOriginalTempo() }
+                                            .controlSize(.mini)
+                                            .help("Databases give one tempo per song. This makes it the tempo of the parts near it in the song map; the other parts keep theirs.")
+                                    }
+                                } else if model.songTempoOverride.map({ abs($0 - o.bpm) > 0.05 }) ?? true, model.tempoSourceLabel != o.sources {
                                     Button("Use \(String(format: "%.1f", o.bpm))") { model.useOriginalTempo() }
                                         .controlSize(.mini)
                                         .help("Make the databases' tempo this song's tempo. The click switches to it now and on every play.")

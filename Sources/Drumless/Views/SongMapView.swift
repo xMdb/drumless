@@ -140,7 +140,15 @@ struct IntroOutroShade: View {
 @MainActor
 struct SongMapBar: View {
     @EnvironmentObject var model: AppModel
-    @State private var editing = false
+    @StateObject private var editing = LocalState(false)
+
+    /// "Part 2 of 2: 99.0 BPM from 1:59.7", while the click follows the map.
+    private func partText(_ s: SongStructure) -> String? {
+        guard let i = model.tempoPart, s.tempo.indices.contains(i) else { return nil }
+        let seg = s.tempo[i]
+        let bpm = seg.bpm.map { String(format: "%.1f BPM", $0) } ?? "free time"
+        return "Part \(i + 1) of \(s.tempo.count): \(bpm) from \(formatTimeTenths(seg.start))"
+    }
 
     static func segmentText(_ seg: TempoSegment) -> String {
         let bpm = seg.bpm.map { String(format: "%.1f BPM", $0) } ?? "free time"
@@ -151,9 +159,6 @@ struct SongMapBar: View {
         if let s = model.structure, !s.tempo.isEmpty {
             return s.tempo.map { "\(formatTimeTenths($0.start)) \($0.bpm.map { String(format: "%.1f", $0) } ?? "free")" }.joined(separator: " · ")
         }
-        if !model.liveTempoLog.isEmpty {
-            return "Heard so far: " + model.liveTempoLog.map { "\(formatTimeTenths($0.time)) \(String(format: "%.1f", $0.bpm))" }.joined(separator: " · ")
-        }
         return ""
     }
 
@@ -163,22 +168,18 @@ struct SongMapBar: View {
                 Button { model.skipIntro() } label: { Label("Skip intro", systemImage: "forward.end") }
                     .help("Jump to one bar before the intro ends, so the click counts you in")
             }
-            if model.structure?.outroStart != nil {
-                Button { model.skipOutro() } label: { Label("Skip outro", systemImage: "forward.end.alt") }
-                    .help(model.mode == .live ? "End the song here" : "End the song here. In a folder, play the next song.")
-            }
-            Button { model.previousSection() } label: { Image(systemName: "backward.end") }.help("Previous section")
+            Button { model.previousSection() } label: { Image(systemName: "backward.end") }.help("Previous section").accessibilityLabel("Previous section")
                 .disabled(model.structure?.sections.isEmpty ?? true)
-            Button { model.nextSection() } label: { Image(systemName: "forward.end") }.help("Next section")
+            Button { model.nextSection() } label: { Image(systemName: "forward.end") }.help("Next section").accessibilityLabel("Next section")
                 .disabled(model.structure?.sections.isEmpty ?? true)
             if let s = model.structure, s.tempo.count > 1 {
                 // every tempo change with its time; choosing one plays from there
                 Menu {
-                    ForEach(Array(s.tempo.enumerated()), id: \.offset) { _, seg in
-                        Button(Self.segmentText(seg)) { model.jump(toSongTime: seg.start) }
+                    ForEach(Array(s.tempo.enumerated()), id: \.offset) { i, seg in
+                        Button(Self.segmentText(seg) + (model.tempoPart == i ? "   (playing)" : "")) { model.jump(toSongTime: seg.start) }
                     }
                 } label: {
-                    Text(tempoText).font(.caption.monospacedDigit()).lineLimit(1).truncationMode(.tail)
+                    Text(partText(s) ?? tempoText).font(.caption.monospacedDigit()).lineLimit(1).truncationMode(.tail)
                 }
                 .menuStyle(.button)
                 .buttonStyle(.borderless)
@@ -195,7 +196,7 @@ struct SongMapBar: View {
                 if model.structure?.introEnd != nil { Button("No intro") { model.clearIntro() } }
                 if model.structure?.outroStart != nil { Button("No outro") { model.clearOutro() } }
                 Divider()
-                Button("Edit song map…") { editing = true }
+                Button("Edit song map…") { editing.value = true }
                 Button("Export tempo map as MIDI…") { model.exportMIDI() }.disabled(model.structure == nil)
             } label: { Label("Song map", systemImage: "map") }
                 .menuStyle(.button)
@@ -203,8 +204,28 @@ struct SongMapBar: View {
                 .fixedSize()
         }
         .controlSize(.small)
-        .sheet(isPresented: $editing) { SongMapEditor().environmentObject(model) }
+        .sheet(isPresented: $editing.value) { SongMapEditor().environmentObject(model) }
     }
+}
+
+/// The editor's working copy: a class with @Published fields used through @StateObject, because
+/// SwiftUI's State wrapper is a macro the Command Line Tools can't expand (see LocalState).
+final class SongMapDraft: ObservableObject {
+    @Published var draft = SongStructure(duration: 1)
+    @Published var loaded = false
+    @Published var introText = ""
+    @Published var outroText = ""
+    @Published var tempoChanged = false
+    @Published var sectionsChanged = false
+    @Published var endsChanged = false
+    /// Bumped when rows are added, removed or reordered, so the rows are rebuilt.
+    @Published var rows = 0
+}
+
+/// The text a row is editing.
+final class RowText: ObservableObject {
+    @Published var start = ""
+    @Published var bpm = ""
 }
 
 /// Edit the tempo map, sections, intro and outro by hand. Changes apply when you press Save.
@@ -212,13 +233,7 @@ struct SongMapBar: View {
 struct SongMapEditor: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
-    @State private var draft = SongStructure(duration: 1)
-    @State private var loaded = false
-    @State private var introText = ""
-    @State private var outroText = ""
-    @State private var tempoChanged = false
-    @State private var sectionsChanged = false
-    @State private var endsChanged = false
+    @StateObject private var st = SongMapDraft()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -229,32 +244,37 @@ struct SongMapEditor: View {
                 Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 6) {
                     GridRow {
                         Text("Intro ends")
-                        TextField("none", text: $introText).frame(width: 80).onChange(of: introText) { _, _ in endsChanged = true }
-                        Button("Playhead") { introText = formatTimeTenths(model.songTime(model.position)) }
-                        Button("None") { introText = "" }
+                        TextField("none", text: $st.introText).frame(width: 80).onChange(of: st.introText) { _, _ in st.endsChanged = true }
+                        Button("Playhead") { st.introText = formatTimeTenths(model.songTime(model.position)) }
+                        Button("None") { st.introText = "" }
                     }
                     GridRow {
                         Text("Outro starts")
-                        TextField("none", text: $outroText).frame(width: 80).onChange(of: outroText) { _, _ in endsChanged = true }
-                        Button("Playhead") { outroText = formatTimeTenths(model.songTime(model.position)) }
-                        Button("None") { outroText = "" }
+                        TextField("none", text: $st.outroText).frame(width: 80).onChange(of: st.outroText) { _, _ in st.endsChanged = true }
+                        Button("Playhead") { st.outroText = formatTimeTenths(model.songTime(model.position)) }
+                        Button("None") { st.outroText = "" }
                     }
                 }
                 .padding(4)
             }
             GroupBox("Tempo") {
                 VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(draft.tempo.enumerated()), id: \.offset) { i, _ in
-                        TempoRow(seg: element($draft.tempo, i, TempoSegment(start: 0, bpm: 120)), first: i == 0, changed: $tempoChanged) {
-                            if i < draft.tempo.count { draft.tempo.remove(at: i); tempoChanged = true }
+                    // rebuilt after a row is added or removed, so each row reads its own times again
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(st.draft.tempo.enumerated()), id: \.offset) { i, _ in
+                            TempoRow(seg: element($st.draft.tempo, i, TempoSegment(start: 0, bpm: 120)), first: i == 0, changed: $st.tempoChanged) {
+                                if i < st.draft.tempo.count { st.draft.tempo.remove(at: i); st.tempoChanged = true; st.rows += 1 }
+                            }
                         }
                     }
+                    .id(st.rows)
                     Button("Add a tempo change at the playhead") {
                         let t = model.songTime(model.position)
-                        let bpm = draft.segment(at: t)?.bpm ?? model.displayBPM ?? 120
-                        draft.tempo.append(TempoSegment(start: t, bpm: bpm, beatsPerBar: model.metronome.beatsPerBar, barLine: t))
-                        draft.tempo.sort { $0.start < $1.start }
-                        tempoChanged = true
+                        let bpm = st.draft.segment(at: t)?.bpm ?? model.displayBPM ?? 120
+                        st.draft.tempo.append(TempoSegment(start: t, bpm: bpm, beatsPerBar: model.metronome.beatsPerBar, barLine: t))
+                        st.draft.tempo.sort { $0.start < $1.start }
+                        st.tempoChanged = true
+                        st.rows += 1
                     }
                 }
                 .padding(4)
@@ -262,18 +282,20 @@ struct SongMapEditor: View {
             GroupBox("Sections") {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(draft.sections.enumerated()), id: \.offset) { i, _ in
-                            SectionRow(sec: element($draft.sections, i, SongSection(start: 0, kind: .verse)), changed: $sectionsChanged) {
-                                if i < draft.sections.count { draft.sections.remove(at: i); sectionsChanged = true }
+                        ForEach(Array(st.draft.sections.enumerated()), id: \.offset) { i, _ in
+                            SectionRow(sec: element($st.draft.sections, i, SongSection(start: 0, kind: .verse)), changed: $st.sectionsChanged) {
+                                if i < st.draft.sections.count { st.draft.sections.remove(at: i); st.sectionsChanged = true; st.rows += 1 }
                             }
                         }
                     }
+                    .id(st.rows)
                 }
                 .frame(maxHeight: 220)
                 Button("Add a section at the playhead") {
-                    draft.sections.append(SongSection(start: model.songTime(model.position), kind: .verse))
-                    draft.sections.sort { $0.start < $1.start }
-                    sectionsChanged = true
+                    st.draft.sections.append(SongSection(start: model.songTime(model.position), kind: .verse))
+                    st.draft.sections.sort { $0.start < $1.start }
+                    st.sectionsChanged = true
+                    st.rows += 1
                 }
                 .padding(4)
             }
@@ -289,13 +311,13 @@ struct SongMapEditor: View {
         .padding(18)
         .frame(width: 560)
         .onAppear {
-            guard !loaded else { return }
-            loaded = true
-            draft = model.structure ?? SongStructure(duration: max(model.duration, 1),
-                                                     tempo: [TempoSegment(start: 0, bpm: model.displayBPM, beatsPerBar: model.metronome.beatsPerBar, barLine: 0)])
-            introText = draft.introEnd.map(formatTimeTenths) ?? ""
-            outroText = draft.outroStart.map(formatTimeTenths) ?? ""
-            endsChanged = false
+            guard !st.loaded else { return }
+            st.loaded = true
+            st.draft = model.structure ?? SongStructure(duration: max(model.duration, 1),
+                                                        tempo: [TempoSegment(start: 0, bpm: model.displayBPM, beatsPerBar: model.metronome.beatsPerBar, barLine: 0)])
+            st.introText = st.draft.introEnd.map(formatTimeTenths) ?? ""
+            st.outroText = st.draft.outroStart.map(formatTimeTenths) ?? ""
+            st.endsChanged = false
         }
     }
 
@@ -306,9 +328,9 @@ struct SongMapEditor: View {
     }
 
     private func apply() {
-        let d = draft
-        let intro = parseTime(introText), outro = parseTime(outroText)
-        let t = tempoChanged, s = sectionsChanged, e = endsChanged
+        let d = st.draft
+        let intro = parseTime(st.introText), outro = parseTime(st.outroText)
+        let t = st.tempoChanged, s = st.sectionsChanged, e = st.endsChanged
         guard t || s || e else { return }
         model.editStructure(tempo: t, sections: s, introOutro: e) { x in
             if t { x.tempo = d.tempo }
@@ -324,27 +346,26 @@ private struct TempoRow: View {
     let first: Bool
     @Binding var changed: Bool
     let remove: () -> Void
-    @State private var startText = ""
-    @State private var bpmText = ""
+    @StateObject private var text = RowText()
     var body: some View {
         HStack(spacing: 8) {
-            TextField("0:00.0", text: $startText).frame(width: 70).disabled(first)
-                .onChange(of: startText) { _, v in if let t = parseTime(v), abs(t - seg.start) > 0.01 { seg.start = t; seg.barLine = t; changed = true } }
-            TextField("BPM", text: $bpmText).frame(width: 60)
-                .onChange(of: bpmText) { _, v in if let b = Double(v), b >= 30, b <= 300, b != seg.bpm { seg.bpm = b; changed = true } }
+            TextField("0:00.0", text: $text.start).frame(width: 70).disabled(first).accessibilityLabel("Start time")
+                .onChange(of: text.start) { _, v in if let t = parseTime(v), abs(t - seg.start) > 0.01 { seg.start = t; seg.barLine = t; changed = true } }
+            TextField("BPM", text: $text.bpm).frame(width: 60).accessibilityLabel("Tempo in BPM")
+                .onChange(of: text.bpm) { _, v in if let b = Double(v), b >= 30, b <= 300, b != seg.bpm { seg.bpm = b; changed = true } }
             Text("BPM")
             Picker("", selection: Binding(get: { seg.beatsPerBar }, set: { seg.beatsPerBar = $0; changed = true })) {
                 ForEach(1...12, id: \.self) { Text("\($0)/4").tag($0) }
             }
             .frame(width: 80).labelsHidden()
-            Toggle("Free time", isOn: Binding(get: { seg.bpm == nil }, set: { seg.bpm = $0 ? nil : (Double(bpmText) ?? 120); changed = true }))
+            Toggle("Free time", isOn: Binding(get: { seg.bpm == nil }, set: { seg.bpm = $0 ? nil : (Double(text.bpm) ?? 120); changed = true }))
                 .toggleStyle(.checkbox)
             Spacer()
-            if !first { Button(action: remove) { Image(systemName: "minus.circle") }.buttonStyle(.borderless) }
+            if !first { Button(action: remove) { Image(systemName: "minus.circle") }.buttonStyle(.borderless).accessibilityLabel("Remove this tempo change") }
         }
         .onAppear {
-            startText = formatTimeTenths(seg.start)
-            bpmText = seg.bpm.map { String(format: "%.2f", $0) } ?? ""
+            text.start = formatTimeTenths(seg.start)
+            text.bpm = seg.bpm.map { String(format: "%.2f", $0) } ?? ""
         }
     }
 }
@@ -354,19 +375,19 @@ private struct SectionRow: View {
     @Binding var sec: SongSection
     @Binding var changed: Bool
     let remove: () -> Void
-    @State private var startText = ""
+    @StateObject private var text = RowText()
     var body: some View {
         HStack(spacing: 8) {
-            TextField("0:00.0", text: $startText).frame(width: 70)
-                .onChange(of: startText) { _, v in if let t = parseTime(v), abs(t - sec.start) > 0.01 { sec.start = t; changed = true } }
+            TextField("0:00.0", text: $text.start).frame(width: 70).accessibilityLabel("Start time")
+                .onChange(of: text.start) { _, v in if let t = parseTime(v), abs(t - sec.start) > 0.01 { sec.start = t; changed = true } }
             Picker("", selection: Binding(get: { sec.kind }, set: { sec.kind = $0; changed = true })) {
                 ForEach(SongSection.Kind.allCases, id: \.self) { Text($0.name).tag($0) }
             }
             .frame(width: 130).labelsHidden()
             TextField("Name (optional)", text: Binding(get: { sec.label }, set: { sec.label = $0; changed = true })).frame(width: 150)
             Spacer()
-            Button(action: remove) { Image(systemName: "minus.circle") }.buttonStyle(.borderless)
+            Button(action: remove) { Image(systemName: "minus.circle") }.buttonStyle(.borderless).accessibilityLabel("Remove this section")
         }
-        .onAppear { startText = formatTimeTenths(sec.start) }
+        .onAppear { text.start = formatTimeTenths(sec.start) }
     }
 }

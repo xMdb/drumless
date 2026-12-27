@@ -144,6 +144,11 @@ func runFeatureTests() {
 
     print("Song structure edits")
     do {
+        let multi = SongStructure(duration: 160, tempo: [TempoSegment(start: 0, bpm: 112.5), TempoSegment(start: 43, bpm: 111),
+                                                         TempoSegment(start: 69, bpm: 112.5), TempoSegment(start: 120, bpm: 99)])
+        check(multi.parts(nearBPM: 110.8) == [0, 1, 2], "a database's one tempo (110.8) belongs to the parts near it, not to the 99 BPM part")
+        check(multi.parts(nearBPM: 49.5) == [3], "half time counts as near (49.5 for the 99 BPM part)")
+        check(multi.parts(nearBPM: 140) == [0, 2], "with no part near, the closest one")
         var s = SongStructure(duration: 100, tempo: [TempoSegment(start: 3, bpm: 120), TempoSegment(start: 50, bpm: 100), TempoSegment(start: 50.2, bpm: 101)],
                               sections: [SongSection(start: 40, kind: .chorus), SongSection(start: 0, kind: .verse), SongSection(start: 120, kind: .outro)],
                               introEnd: 0, outroStart: 99.99)
