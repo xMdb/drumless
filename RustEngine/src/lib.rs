@@ -15,6 +15,8 @@ extern crate alloc;
 pub mod bands;
 pub mod engine;
 pub mod ffi;
+pub mod flac;
+pub mod rhythm;
 pub mod fft;
 pub mod m;
 pub mod resampler;

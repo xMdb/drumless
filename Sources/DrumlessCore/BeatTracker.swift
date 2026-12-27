@@ -1,3 +1,4 @@
+import CDrumlessEngine
 import Foundation
 
 /// Result of analysing a song's rhythm. Times are in seconds of the original audio.
@@ -27,6 +28,18 @@ public struct BeatAnalysis: Codable, Equatable, Sendable {
 
 /// Tempo estimation + Ellis-style dynamic-programming beat tracking on an onset envelope.
 /// A 1:1 port of the validated Python reference (beats.py).
+/// Hot loops of the tempo analysis.
+public enum TempoKernels {
+    /// Unbiased autocorrelation r[l] = Σ x[t]·x[t+l] / (n − l), l = 0 ..< count (Rust engine).
+    public static func autocorrelation(_ x: [Double], count: Int) -> [Double] {
+        let m = min(count, x.count)
+        guard m > 0 else { return [] }
+        var ac = [Double](repeating: 0, count: m)
+        x.withUnsafeBufferPointer { p in ac.withUnsafeMutableBufferPointer { o in dl_autocorrelation(p.baseAddress!, x.count, m, o.baseAddress!) } }
+        return ac
+    }
+}
+
 public enum BeatTracker {
     public static let minBPM = 50.0
     public static let maxBPM = 220.0
@@ -97,97 +110,100 @@ public enum BeatTracker {
         return (lagToBPM(lag), lag)
     }
 
+    /// Tempo from the whole metrical ladder. A beat period P is credited with the envelope's
+    /// autocorrelation at P/4, P/2, P, 2P, 4P and 8P (sixteenths, eighths, beats, half bars, bars,
+    /// two bars), so a syncopated "3 + 3 + 2" kick pattern, whose own repetition is 1.5 beats, can't
+    /// win against the beat (a common error of plain autocorrelation: 2/3 of the real tempo).
+    /// `startBPM`/`stdOctaves`: log-normal prior. Returns (bpm, lag in frames).
+    public static func estimateTempoMetrical(_ env: [Double], startBPM: Double = 120, stdOctaves: Double = 0.8,
+                                             minBPM lo: Double = 60, maxBPM hi: Double = 200) -> (bpm: Double, lag: Double) {
+        let n = env.count
+        let fallback = (startBPM, bpmToLag(startBPM))
+        if n < 32 { return fallback }
+        let xs = smoothedCentred(env)
+        // lags up to 4 bars at 40 BPM (~6 s): the 8P term only counts for tempos above ~80 BPM
+        let acLen = min(n - 1, Int(4 * bpmToLag(40)) + 4)
+        if acLen < Int(bpmToLag(hi)) * 2 { return fallback }
+        var ac = TempoKernels.autocorrelation(xs, count: acLen)
+        guard ac[0] > 0 else { return fallback }
+        let a0 = ac[0]
+        for i in 0..<ac.count { ac[i] = max(0, ac[i] / a0) }
+        @inline(__always) func at(_ lag: Double) -> Double {
+            let i = Int(lag)
+            if i + 1 >= ac.count || lag < 1.5 { return 0 }
+            let f = lag - Double(i)
+            return ac[i] * (1 - f) + ac[i + 1] * f
+        }
+        let mults: [Double] = [0.25, 0.5, 1, 2, 4, 8]
+        let weights: [Double] = [0.5, 1, 1.5, 1, 0.7, 0.4]
+        let step = 0.25
+        let count = Int(((hi - lo) / step).rounded()) + 1
+        var scores = [Double](repeating: 0, count: count)
+        let l2s = log2(startBPM)
+        for c in 0..<count {
+            let bpm = lo + Double(c) * step
+            let L = bpmToLag(bpm)
+            var s = 0.0
+            for (m, w) in zip(mults, weights) where m * L < Double(ac.count - 2) { s += w * at(m * L) }
+            let z = (log2(bpm) - l2s) / stdOctaves
+            scores[c] = s * exp(-0.5 * z * z)
+        }
+        var k = 0
+        for i in 1..<count where scores[i] > scores[k] { k = i }
+        var off = 0.0
+        if k > 0 && k < count - 1 {
+            let a = scores[k - 1], b = scores[k], c = scores[k + 1]
+            let den = a - 2 * b + c
+            if den < 0 { off = min(max(0.5 * (a - c) / den, -0.5), 0.5) }
+        }
+        let bpm = lo + (Double(k) + off) * step
+        return (bpm, bpmToLag(bpm))
+    }
+
+    /// Gaussian-smoothed (σ 1.5 frames), mean-removed envelope.
+    static func smoothedCentred(_ env: [Double]) -> [Double] {
+        let n = env.count
+        var g = [Double](repeating: 0, count: 11)
+        var gs = 0.0
+        for i in 0..<11 { g[i] = exp(-0.5 * pow(Double(i - 5) / 1.5, 2)); gs += g[i] }
+        var xs = [Double](repeating: 0, count: n)
+        env.withUnsafeBufferPointer { e in
+            for i in 0..<n {
+                var s = 0.0
+                for k in -5...5 {
+                    let j = i + k
+                    if j >= 0 && j < n { s += e[j] * g[k + 5] }
+                }
+                xs[i] = s / gs
+            }
+        }
+        let mean = xs.reduce(0, +) / Double(max(n, 1))
+        for i in 0..<n { xs[i] -= mean }
+        return xs
+    }
+
     /// Dynamic-programming beat tracker. `period` in frames. Returns beat frame indices and the local score.
     public static func track(_ env: [Double], period: Double, tightness: Double = 100) -> (beats: [Int], local: [Double]) {
         let n = env.count
         if n < 4 || period < 2 { return ([], env) }
-        // local score: gaussian of width period/32 (radius round(period))
-        let R = roundHalfUp(period)
-        var w = [Double](repeating: 0, count: 2 * R + 1)
-        for k in -R...R { w[k + R] = exp(-0.5 * pow(Double(k) * 32.0 / period, 2)) }
+        // the Ellis DP runs in the Rust engine (a straight port of the Swift original)
         var local = [Double](repeating: 0, count: n)
-        for i in 0..<n {
-            var s = 0.0
-            let lo = max(-R, -i), hi = min(R, n - 1 - i)
-            if lo <= hi { for k in lo...hi { s += env[i + k] * w[k + R] } }
-            local[i] = s
-        }
-        let lo = roundHalfUp(-2 * period)
-        let hi = roundHalfUp(-period / 2)
-        var offsets: [Int] = []
-        var txwt: [Double] = []
-        if lo <= hi {
-            for o in lo...hi {
-                offsets.append(o)
-                let r = log(Double(-o) / period)
-                txwt.append(-tightness * r * r)
-            }
-        }
-        var cum = local
-        var backlink = [Int](repeating: -1, count: n)
-        var first = true
-        let maxLocal = local.max() ?? 0
-        let thresh = 0.01 * maxLocal
-        for i in 0..<n {
-            var best = -Double.infinity
-            var arg = -1
-            for (idx, o) in offsets.enumerated() {
-                let j = i + o
-                if j < 0 { continue }
-                let v = cum[j] + txwt[idx]
-                if v > best { best = v; arg = j }
-            }
-            if arg >= 0 && !(first && local[i] < thresh) {
-                cum[i] = local[i] + best
-                backlink[i] = arg
-            } else {
-                cum[i] = local[i]
-                backlink[i] = -1
-            }
-            if first && local[i] >= thresh { first = false }
-        }
-        // last beat: last local max of cum that is >= half the median local-max value
-        var lm: [Int] = []
-        if n >= 3 {
-            for i in 1..<(n - 1) where cum[i] >= cum[i - 1] && cum[i] >= cum[i + 1] { lm.append(i) }
-        }
-        if lm.isEmpty { lm = [n - 1] }
-        let med = median(lm.map { cum[$0] })
-        var tail = -1
-        for i in lm where cum[i] >= 0.5 * med { tail = i }
-        if tail < 0 {
-            var am = 0
-            for i in 1..<n where cum[i] > cum[am] { am = i }
-            tail = am
-        }
-        var beats = [tail]
-        var guardCount = 0
-        while backlink[beats[beats.count - 1]] >= 0 && guardCount < n {
-            beats.append(backlink[beats[beats.count - 1]])
-            guardCount += 1
-        }
-        beats.reverse()
-        // trim weak leading / trailing beats
-        if beats.count > 2 {
-            let k: [Double] = [0, 0.5, 1, 0.5, 0]
-            let vals = beats.map { local[$0] }
-            var sm = [Double](repeating: 0, count: vals.count)
-            for i in 0..<vals.count {
-                var s = 0.0
-                for m in -2...2 {
-                    let j = i + m
-                    if j >= 0 && j < vals.count { s += vals[j] * k[m + 2] }
+        var beats = [Int64](repeating: 0, count: max(16, Int(Double(n) / max(period * 0.4, 1)) + 16))
+        var count = 0
+        env.withUnsafeBufferPointer { e in
+            local.withUnsafeMutableBufferPointer { l in
+                count = beats.withUnsafeMutableBufferPointer { b in
+                    dl_beat_track(e.baseAddress!, n, period, tightness, b.baseAddress!, b.count, l.baseAddress!)
                 }
-                sm[i] = s
+                if count > beats.count {
+                    beats = [Int64](repeating: 0, count: count)
+                    count = beats.withUnsafeMutableBufferPointer { b in
+                        dl_beat_track(e.baseAddress!, n, period, tightness, b.baseAddress!, b.count, l.baseAddress!)
+                    }
+                }
             }
-            let th = 0.5 * (sm.map { $0 * $0 }.reduce(0, +) / Double(sm.count)).squareRoot()
-            var a = 0
-            while a < sm.count && sm[a] <= th { a += 1 }
-            var b = sm.count - 1
-            while b > a && sm[b] <= th { b -= 1 }
-            if a <= b { beats = Array(beats[a...b]) } else { beats = [] }
         }
-        return (beats, local)
+        return (beats.prefix(min(count, beats.count)).map { Int($0) }, local)
     }
 
     /// Sub-frame beat positions: parabolic interpolation of the onset peak within ±2 frames.
@@ -283,21 +299,18 @@ public enum RhythmAnalyzer {
         let drumEnv = OnsetEnvelope.normalize(OnsetEnvelope.flux(bands: f.drumBands, frames: f.frames))
         var env = [Double](repeating: 0, count: f.frames)
         for i in 0..<f.frames { env[i] = mixEnv[i] + drumEnv[i] }
-        // Tempo from the full-mix envelope (the drum stem alone over-weights the kick/snare alternation,
-        // which pulls fast songs to half time); beat placement uses mix + drums for sharper onsets.
-        return analyze(envelope: env, tempoEnvelope: mixEnv, features: f, beatsPerBar: beatsPerBar, metadataBPM: metadataBPM)
+        // Tempo from the whole metrical ladder of mix + drums (see estimateTempoMetrical); beat
+        // placement uses the same envelope (the drums make the onsets sharper).
+        return analyze(envelope: env, features: f, beatsPerBar: beatsPerBar, metadataBPM: metadataBPM)
     }
 
     public static func analyze(envelope env: [Double], tempoEnvelope: [Double]? = nil, features f: RhythmFeatures?,
                                beatsPerBar: Int, metadataBPM: Double?) -> BeatAnalysis {
-        var (acf, lag) = BeatTracker.estimateTempo(tempoEnvelope ?? env)
-        // If the library has a BPM tag at a simple ratio of our estimate, use that metrical level.
-        if let tag = metadataBPM, tag >= 40, tag <= 260 {
-            for r in [0.5, 2.0, 1.0 / 3.0, 3.0, 2.0 / 3.0, 1.5, 1.0] {
-                let cand = acf * r
-                if abs(cand - tag) / tag < 0.04 { acf = cand; lag = BeatTracker.bpmToLag(cand); break }
-            }
-        }
+        // A known BPM (library tag, saved or online) only picks the metrical level and centres the
+        // search; the beats themselves still come from the audio.
+        let known = metadataBPM.flatMap { $0 >= 40 && $0 <= 260 ? $0 : nil }
+        let (acf, lag) = known.map { BeatTracker.estimateTempoMetrical(tempoEnvelope ?? env, startBPM: $0, stdOctaves: 0.1, minBPM: 40, maxBPM: 260) }
+            ?? BeatTracker.estimateTempoMetrical(tempoEnvelope ?? env)
         let (beatFrames, _) = BeatTracker.track(env, period: lag)
         let refined = BeatTracker.refine(env, beats: beatFrames)
         let times = refined.map { BeatTracker.frameToSeconds($0) }
@@ -316,8 +329,17 @@ public enum RhythmAnalyzer {
 /// Picks which beat is "1": kick on 1 (and 3), snare on the backbeat, harmonic change and crashes on 1.
 public enum DownbeatEstimator {
     public static func estimate(beatFrames: [Double], features f: RhythmFeatures, beatsPerBar N: Int) -> Int {
+        let sc = scores(beatFrames: beatFrames, features: f, beatsPerBar: N)
+        var best = 0
+        for i in 0..<sc.count where sc[i] > sc[best] { best = i }
+        return best
+    }
+
+    /// Evidence for each beat position being "1" (index k: beat k of `beatFrames` is a downbeat).
+    /// Empty when there are too few beats.
+    public static func scores(beatFrames: [Double], features f: RhythmFeatures, beatsPerBar N: Int) -> [Double] {
         let nb = beatFrames.count
-        if nb < 2 * N || N < 2 { return 0 }
+        if nb < 2 * N || N < 2 { return [] }
         let B = BandAnalyzer.bandCount
         let analyzer = BandAnalyzer()
         let binHz = Spec.sampleRate / Double(Spec.nFFT)
@@ -373,8 +395,7 @@ public enum DownbeatEstimator {
         let S = z(beatFrames.map { atBeat(snare, $0) })
         let C = z(beatFrames.map { atBeat(cym, $0) })
         let H = z(novelty)
-        var bestPhase = 0
-        var bestScore = -Double.infinity
+        var all = [Double](repeating: 0, count: N)
         for phase in 0..<N {
             var sum = [Double](repeating: 0, count: N * 4)   // per position: kick, snare, cym, harm
             var cnt = [Double](repeating: 0, count: N)
@@ -397,8 +418,8 @@ public enum DownbeatEstimator {
                 score += 0.3 * (mean(2, 0) - 0.5 * (mean(1, 0) + mean(3, 0)))
             }
             if phase == 0 { score += 0.05 }   // tiny tie-break towards the song's first beat
-            if score > bestScore { bestScore = score; bestPhase = phase }
+            all[phase] = score
         }
-        return bestPhase
+        return all
     }
 }

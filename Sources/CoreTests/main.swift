@@ -520,6 +520,115 @@ do {
     check(u.hasPrefix("https://api.deezer.com/search?q=") && u.contains("Back%20In%20Black%22") && !u.contains("Remaster"), "search URL: \(u)")
 }
 
+print("Tempo databases (ReccoBeats, GetSongBPM, consensus)")
+do {
+    let rbSearch = """
+    {"content":[
+      {"id":"aaaa-1","trackTitle":"Back In Black (Live)","artists":[{"id":"x","name":"AC/DC"}],"durationMs":290000,"isrc":"AUAP08000001","href":"https://open.spotify.com/track/1"},
+      {"id":"bbbb-2","trackTitle":"Back In Black","artists":[{"id":"x","name":"AC/DC"}],"durationMs":255000,"isrc":"AUAP08000002","href":"https://open.spotify.com/track/2"},
+      {"id":"cccc-3","trackTitle":"Back In Black","artists":[{"id":"y","name":"Tribute Band"}],"durationMs":255000}
+    ],"page":0,"size":10,"totalElements":3,"totalPages":1}
+    """.data(using: .utf8)!
+    check(ReccoBeatsTempo.matchingIDs(json: rbSearch, title: "Back In Black", artist: "AC/DC", duration: 255.3) == ["bbbb-2"], "ReccoBeats: title, artist and length pick the studio track")
+    check(ReccoBeatsTempo.tempo(featuresJSON: #"{"content":[{"id":"bbbb-2","tempo":94.12,"energy":0.7}]}"#.data(using: .utf8)!) == 94.12, "ReccoBeats tempo (number)")
+    check(ReccoBeatsTempo.tempo(featuresJSON: #"{"content":[{"id":"bbbb-2","tempo":"120.0"}]}"#.data(using: .utf8)!) == 120, "ReccoBeats tempo (string)")
+    check(ReccoBeatsTempo.tempo(featuresJSON: #"{"content":[]}"#.data(using: .utf8)!) == nil, "ReccoBeats without features")
+    let u = ReccoBeatsTempo.featuresURL(ids: ["bbbb-2", "bad id&x=1"])!.absoluteString
+    check(u == "https://api.reccobeats.com/v1/audio-features?ids=bbbb-2", "ReccoBeats ids are sanitised (\(u))")
+    check(SongMatch.isISRC("USUM71703861") && !SongMatch.isISRC("US-UM7-17-03861"), "ISRC check")
+    let gsb = #"{"search":[{"id":"abc","title":"Enter Sandman","tempo":"123","artist":{"name":"Metallica"}},{"id":"d","title":"Enter Sandman","tempo":"90","artist":{"name":"Someone Else"}}]}"#.data(using: .utf8)!
+    check(GetSongBPMTempo.tempo(json: gsb, title: "Enter Sandman", artist: "Metallica") == 123, "GetSongBPM: matching artist only")
+    check(GetSongBPMTempo.tempo(json: #"{"search":{"error":"no result"}}"#.data(using: .utf8)!, title: "x", artist: "y") == nil, "GetSongBPM: no result")
+    let c1 = TempoConsensus.combine([("ReccoBeats", 127.98), ("Deezer", 128), ("GetSongBPM", 64)])!
+    check(c1.confirmed && abs(c1.bpm - 127.98) < 1e-9 && c1.sources.count == 3, "consensus: half-time answer agrees, precise value kept (\(c1.bpm))")
+    let c2 = TempoConsensus.combine([("ReccoBeats", 96.0), ("Deezer", 128.0)])!
+    check(!c2.confirmed && c2.bpm == 96, "consensus: disagreeing sources aren't 'confirmed'; the first wins")
+    let c3 = TempoConsensus.combine([("Music BPM field", 140), ("Deezer", 70.2), ("ReccoBeats", 70.1)])!
+    check(c3.confirmed && abs(c3.bpm - 70.15) < 1e-9, "consensus: the level most sources report (\(c3.bpm))")
+}
+
+print("Tap tempo and steady grids keep counting")
+do {
+    var tap = TapTempo()
+    var b: Double? = nil
+    for t in [0.0, 0.5, 1.0, 1.5, 2.62, 2.5 + 0.5, 3.5] { b = tap.tap(at: t) }   // one late tap
+    check(b.map { abs($0 - 120) < 1.5 } ?? false, "a late tap doesn't throw the tempo off (\(b.map { String(format: "%.2f", $0) } ?? "-"))")
+    var tap2 = TapTempo()
+    for t in [0.0, 0.5, 1.0, 1.5] { _ = tap2.tap(at: t) }
+    let fast = [1.8, 2.1, 2.4, 2.7].compactMap { tap2.tap(at: $0) }.last
+    check(fast.map { abs($0 - 200) < 1 } ?? false, "a clearly new tempo starts over (\(fast ?? 0))")
+    // offline: a steady grid through the anchor keeps the anchor's place in the bar
+    var a = BeatAnalysis(bpm: 120, acfBPM: 120, beats: (0..<200).map { 0.5 + Double($0) * 0.5 }, gridOrigin: 0.5, gridPeriod: 0.5,
+                         downbeatIndex: 1, beatsPerBar: 4, confidence: 1)
+    a.downbeatIndex = 1
+    var s = MetronomeSettings()
+    let (b0, d0) = MetronomeBuilder.beats(a, s, duration: 100)
+    let anchor = MetronomeBuilder.anchor(after: 30.01, beats: b0, downbeat: d0, beatsPerBar: 4, shift: 0)!
+    s.mode = .steady; s.manualBPM = 133.3
+    let (b1, d1) = MetronomeBuilder.beats(a, s, duration: 100, steadyAnchor: anchor)
+    let i1 = b1.firstIndex { abs($0 - anchor.time) < 1e-9 }
+    check(i1 != nil && ((i1! - d1) % 4 + 4) % 4 == anchor.barPosition, "tapped tempo continues from the next beat at the same bar position (beat \(anchor.barPosition + 1))")
+}
+
+print("Live click: no accent until beat 1 is known; tapping keeps the count")
+do {
+    let tracker = LiveBeatTracker()
+    let lock = tracker.lock
+    // a steady 120 BPM song: feed clean beats straight to the lock through the tracker's grid
+    var beats: [Double] = []
+    var t = 0.31
+    while t < 60 { beats.append(t); t += 0.5 }
+    var heard: [(Double, UInt8)] = []
+    var schedule = ClickSchedule.empty
+    var s = MetronomeSettings()
+    var played = 0.0
+    var tapped = false
+    for step in 1...240 {
+        let head = Double(step) * 0.25
+        tracker.playbackSeconds = max(0, head - 1.1)
+        lock.update(beats: beats.filter { $0 < head - 0.4 }, head: head, freezeBefore: tracker.playbackSeconds + 0.6, follow: true)
+        if head > 30 && !tapped { tapped = true; s.mode = .steady; s.manualBPM = 126 }    // the drummer taps a new tempo
+        if head > 40 { s.manualBPM = 118 }                                                // and again
+        let new = tracker.schedule(s)
+        for (i, ct) in new.times.enumerated() where ct >= played && ct < tracker.playbackSeconds { heard.append((ct, new.levels[i])) }
+        if !new.times.isEmpty { schedule = new }
+        played = tracker.playbackSeconds
+    }
+    _ = schedule
+    let accents = heard.filter { $0.1 == 0 }
+    check(accents.isEmpty, "no accents while beat 1 is undecided (\(accents.count) heard)")
+    let times = heard.filter { $0.1 <= 1 }.map(\.0)
+    let iv = zip(times.dropFirst(), times).map { $0 - $1 }
+    let odd = iv.filter { $0 < 0.4 || $0 > 0.56 }.count
+    check(!times.isEmpty && odd == 0, "tapping 126 then 118 BPM: no doubled or skipped click (\(times.count) clicks, intervals \(String(format: "%.3f", iv.min() ?? 0))…\(String(format: "%.3f", iv.max() ?? 0)) s)")
+}
+
+print("FLAC decoder (Rust, from memory, parallel)")
+do {
+    let dir = URL(fileURLWithPath: CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : "RustEngine/tests/flac")
+    let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []).filter { $0.pathExtension == "flac" }
+    if files.isEmpty { print("  (no FLAC fixtures found in \(dir.path); skipped)") }
+    var exact = 0
+    for f in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+        guard let data = try? Data(contentsOf: f), let ref = try? Data(contentsOf: f.deletingPathExtension().appendingPathExtension("s32")) else { continue }
+        do {
+            let inf = try FlacDecoder.info(data)
+            let (pcm, rate) = try FlacDecoder.decode(data, threads: 4)
+            let refs = ref.withUnsafeBytes { Array($0.bindMemory(to: Int32.self)) }
+            let ch = inf.channels
+            var worst: Float = 0
+            for i in 0..<pcm.count {
+                let rl = Float(refs[ch * i]) / 2_147_483_648, rr = Float(refs[ch == 1 ? i : ch * i + 1]) / 2_147_483_648
+                worst = max(worst, abs(pcm.left[i] - rl), abs(pcm.right[i] - rr))
+            }
+            if worst < 1e-6 && rate == inf.sampleRate && refs.count == ch * pcm.count { exact += 1 } else { print("  \(f.lastPathComponent): max error \(worst)") }
+        } catch { print("  \(f.lastPathComponent): \(error)") }
+    }
+    if !files.isEmpty { check(exact == files.count, "\(exact)/\(files.count) FLAC files decode bit-exactly (16/24-bit, 44.1–96 kHz, mono, all stereo modes, libFLAC and ffmpeg encoders)") }
+    var junk = Data(repeating: 0xFF, count: 100_000); junk.replaceSubrange(0..<4, with: Array("fLaC".utf8))
+    check((try? FlacDecoder.decode(junk)) == nil, "garbage after a FLAC marker is refused, not crashed on")
+}
+
 print("Live click grid (constant-tempo lock)")
 do {
     // 1. a studio song at 128 BPM: locks, goes final at exactly 128, and never changes again
@@ -750,7 +859,9 @@ if let input = readFloats(dir + "/input.f32"),
     check(abs(60 / g.period - (exp["grid_bpm"] as! Double)) < 1e-6, "grid tempo \(60 / g.period) vs \(exp["grid_bpm"]!)")
     let a = RhythmAnalyzer.analyze(out.features)
     print("  full analysis on Swift features: \(String(format: "%.2f", a.bpm)) BPM, \(a.beats.count) beats, downbeat idx \(a.downbeatIndex), confidence \(String(format: "%.2f", a.confidence))")
-    check(abs(a.bpm - 60 / g.period) < 0.05, "end-to-end tempo agrees")
+    // the clip is the opening of "Vibe Ace" (Kevin MacLeod): 130.4 BPM per madmom's neural beat
+    // tracker. Plain autocorrelation (above) reads 2/3 of it; the metrical estimator gets it right.
+    check(abs(a.bpm - 130.4) < 0.8, "end-to-end tempo \(String(format: "%.2f", a.bpm)) BPM = reference 130.4 (old estimator: \(String(format: "%.2f", 60 / g.period)))")
 } else {
     print("(Python reference fixtures not present in \(dir); skipped bit-exact comparison — run Tools/make_fixtures.py to generate them)")
 }

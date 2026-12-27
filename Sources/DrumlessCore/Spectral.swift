@@ -1,3 +1,4 @@
+import CDrumlessEngine
 import Foundation
 
 /// Signal constants shared by the separator, the analysis and the Core ML model.
@@ -94,20 +95,20 @@ public struct BandAnalyzer {
 public enum OnsetEnvelope {
     /// `bands`: frames × bandCount (row-major). Returns one value per frame.
     public static func flux(bands: [Float], frames: Int, bandCount: Int = BandAnalyzer.bandCount) -> [Double] {
-        var flux = [Double](repeating: 0, count: frames)
-        if frames < 2 { return flux }
+        flux(bands: bands, frames: frames, bandCount: bandCount, range: 0..<bandCount)
+    }
+
+    /// Flux of a band range only (kick, snare … bands). Runs in the Rust engine.
+    public static func flux(bands: [Float], frames: Int, bandCount: Int, range: Range<Int>) -> [Double] {
+        var out = [Double](repeating: 0, count: frames)
+        let f = min(frames, bandCount > 0 ? bands.count / bandCount : 0)
+        if f < 2 { return out }
         bands.withUnsafeBufferPointer { b in
-            for i in 1..<frames {
-                var s: Float = 0
-                let cur = i * bandCount, prev = (i - 1) * bandCount
-                for j in 0..<bandCount {
-                    let d = b[cur + j] - b[prev + j]
-                    if d > 0 { s += d }
-                }
-                flux[i] = Double(s)
+            out.withUnsafeMutableBufferPointer { o in
+                dl_onset_flux(b.baseAddress!, f, bandCount, range.lowerBound, range.upperBound, o.baseAddress!)
             }
         }
-        return flux
+        return out
     }
 
     /// High-pass (subtract ~0.5 s moving average, edge-padded), half-wave rectify, unit variance.
@@ -116,25 +117,10 @@ public enum OnsetEnvelope {
         if n == 0 { return [] }
         var w = Int((0.5 * Spec.frameRate).rounded(.toNearestOrAwayFromZero))
         w |= 1
-        let r = w / 2
-        // prefix sums over edge-padded signal
-        var padded = [Double](repeating: 0, count: n + 2 * r)
-        for i in 0..<(n + 2 * r) {
-            let j = min(max(i - r, 0), n - 1)
-            padded[i] = flux[j]
-        }
-        var ps = [Double](repeating: 0, count: padded.count + 1)
-        for i in 0..<padded.count { ps[i + 1] = ps[i] + padded[i] }
         var env = [Double](repeating: 0, count: n)
-        for i in 0..<n {
-            let ma = (ps[i + w] - ps[i]) / Double(w)
-            env[i] = max(flux[i] - ma, 0)
+        flux.withUnsafeBufferPointer { f in
+            env.withUnsafeMutableBufferPointer { o in dl_onset_normalize(f.baseAddress!, n, w, o.baseAddress!) }
         }
-        let mean = env.reduce(0, +) / Double(n)
-        var v = 0.0
-        for x in env { v += (x - mean) * (x - mean) }
-        let sd = (v / Double(n)).squareRoot()
-        if sd > 0 { for i in 0..<n { env[i] /= sd } }
         return env
     }
 }

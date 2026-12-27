@@ -12,6 +12,7 @@
 #ifndef DRUMLESS_ENGINE_H
 #define DRUMLESS_ENGINE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -49,6 +50,31 @@ int32_t dl_engine_latency_frames(const DLEngine *e);
 int32_t dl_engine_center(const DLEngine *e);
 uint64_t dl_engine_mask_count_errors(const DLEngine *e);
 const char *dl_engine_version(void);
+
+
+/* ---- FLAC decoding (from memory; several ranges may be decoded at the same time) ---- */
+typedef struct {
+    uint32_t sample_rate;
+    uint32_t channels;
+    uint32_t bits;
+    uint32_t max_block;
+    uint64_t total_samples;
+    uint64_t first_frame;
+} DlFlacInfo;
+
+/* 0 ok; -1 not FLAC; -2 bad metadata / unsupported; -3 bad arguments */
+int32_t dl_flac_info(const uint8_t *data, size_t len, DlFlacInfo *out);
+/* byte offsets of up to `count` frame starts splitting the file into parts; returns how many */
+size_t dl_flac_frame_starts(const uint8_t *data, size_t len, size_t count, uint64_t *out, size_t cap);
+/* decode frames in bytes [start, stop) into left/right (each `total` samples); samples written or < 0 */
+int64_t dl_flac_decode_range(const uint8_t *data, size_t len, uint64_t start, uint64_t stop,
+                             float *left, float *right, size_t total);
+
+/* ---- rhythm analysis kernels ---- */
+void dl_onset_flux(const float *bands, size_t frames, size_t count, size_t lo, size_t hi, double *out);
+void dl_onset_normalize(const double *flux, size_t n, size_t w, double *out);
+void dl_autocorrelation(const double *x, size_t n, size_t count, double *out);
+size_t dl_beat_track(const double *env, size_t n, double period, double tightness, int64_t *beats, size_t cap, double *local);
 
 #ifdef __cplusplus
 }

@@ -142,3 +142,112 @@ pub unsafe extern "C" fn dl_engine_mask_count_errors(e: *const DLEngine) -> u64 
 
 #[no_mangle]
 pub extern "C" fn dl_engine_version() -> *const u8 { b"drumless-engine 1.0.0\0".as_ptr() }
+
+// MARK: - FLAC
+
+/// Stream properties of a FLAC file in memory.
+#[repr(C)]
+pub struct DlFlacInfo {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub bits: u32,
+    pub max_block: u32,
+    pub total_samples: u64,
+    pub first_frame: u64,
+}
+
+fn flac_bytes<'a>(data: *const u8, len: usize) -> Option<&'a [u8]> {
+    if data.is_null() || len == 0 || len > isize::MAX as usize { return None; }
+    Some(unsafe { core::slice::from_raw_parts(data, len) })
+}
+
+/// 0 on success; -1 not FLAC, -2 bad metadata / unsupported, -3 bad arguments.
+#[no_mangle]
+pub extern "C" fn dl_flac_info(data: *const u8, len: usize, out: *mut DlFlacInfo) -> i32 {
+    let Some(d) = flac_bytes(data, len) else { return -3 };
+    if out.is_null() { return -3; }
+    match crate::flac::parse_stream_info(d) {
+        Ok(si) => {
+            unsafe {
+                *out = DlFlacInfo { sample_rate: si.sample_rate, channels: si.channels, bits: si.bits, max_block: si.max_block,
+                                    total_samples: si.total_samples, first_frame: si.first_frame as u64 };
+            }
+            0
+        }
+        Err(crate::flac::FlacError::NotFlac) => -1,
+        Err(_) => -2,
+    }
+}
+
+/// Byte offsets of up to `count` frame starts that split the file into parts for parallel
+/// decoding. Returns how many were written to `out` (capacity `cap`).
+#[no_mangle]
+pub extern "C" fn dl_flac_frame_starts(data: *const u8, len: usize, count: usize, out: *mut u64, cap: usize) -> usize {
+    let Some(d) = flac_bytes(data, len) else { return 0 };
+    if out.is_null() || cap == 0 { return 0; }
+    let Ok(si) = crate::flac::parse_stream_info(d) else { return 0 };
+    let s = crate::flac::frame_starts(d, &si, count.clamp(1, 256));
+    let n = s.len().min(cap);
+    for (i, &v) in s.iter().take(n).enumerate() { unsafe { *out.add(i) = v as u64; } }
+    n
+}
+
+/// Decode the frames in bytes [start, stop) into `left`/`right` (each `total` samples long, the
+/// file's total sample count), at their absolute positions. Returns samples written, or < 0.
+/// Several calls on disjoint ranges may run at the same time.
+#[no_mangle]
+pub extern "C" fn dl_flac_decode_range(data: *const u8, len: usize, start: u64, stop: u64,
+                                       left: *mut f32, right: *mut f32, total: usize) -> i64 {
+    let Some(d) = flac_bytes(data, len) else { return -3 };
+    if left.is_null() || right.is_null() || total == 0 || total > (1usize << 34) { return -3; }
+    let Ok(si) = crate::flac::parse_stream_info(d) else { return -2 };
+    if si.total_samples as usize != total { return -3; }
+    let l = unsafe { core::slice::from_raw_parts_mut(left, total) };
+    let r = unsafe { core::slice::from_raw_parts_mut(right, total) };
+    match crate::flac::decode_range(d, &si, (start as usize).max(si.first_frame), stop as usize, l, r) {
+        Ok(n) => n as i64,
+        Err(_) => -4,
+    }
+}
+
+// MARK: - rhythm analysis kernels
+
+/// Spectral flux of bands [lo, hi) of a frames × count matrix into `out` (frames values).
+#[no_mangle]
+pub extern "C" fn dl_onset_flux(bands: *const f32, frames: usize, count: usize, lo: usize, hi: usize, out: *mut f64) {
+    if bands.is_null() || out.is_null() || frames == 0 || count == 0 || frames > (1 << 28) / count.max(1) { return; }
+    let b = unsafe { core::slice::from_raw_parts(bands, frames * count) };
+    let o = unsafe { core::slice::from_raw_parts_mut(out, frames) };
+    crate::rhythm::flux(b, frames, count, lo, hi, o);
+}
+
+/// Moving-average high-pass (window `w` frames), half-wave rectification, unit variance.
+#[no_mangle]
+pub extern "C" fn dl_onset_normalize(flux: *const f64, n: usize, w: usize, out: *mut f64) {
+    if flux.is_null() || out.is_null() || n == 0 || n > 1 << 28 { return; }
+    let f = unsafe { core::slice::from_raw_parts(flux, n) };
+    let o = unsafe { core::slice::from_raw_parts_mut(out, n) };
+    crate::rhythm::normalize(f, w.max(1), o);
+}
+
+/// Unbiased autocorrelation of `x` (n values), lags 0 ..< count.
+#[no_mangle]
+pub extern "C" fn dl_autocorrelation(x: *const f64, n: usize, count: usize, out: *mut f64) {
+    if x.is_null() || out.is_null() || n == 0 || n > 1 << 28 { return; }
+    let xs = unsafe { core::slice::from_raw_parts(x, n) };
+    let o = unsafe { core::slice::from_raw_parts_mut(out, count.min(n)) };
+    crate::rhythm::autocorrelation(xs, o);
+}
+
+/// Dynamic-programming beat tracking. Writes up to `cap` beat frames to `beats`, the local score
+/// (n values) to `local`; returns the number of beats (may exceed `cap`: call again with more room).
+#[no_mangle]
+pub extern "C" fn dl_beat_track(env: *const f64, n: usize, period: f64, tightness: f64,
+                                beats: *mut i64, cap: usize, local: *mut f64) -> usize {
+    if env.is_null() || local.is_null() || n == 0 || n > 1 << 28 { return 0; }
+    let e = unsafe { core::slice::from_raw_parts(env, n) };
+    let l = unsafe { core::slice::from_raw_parts_mut(local, n) };
+    let b = crate::rhythm::track(e, period, tightness, l);
+    if !beats.is_null() { for (i, &v) in b.iter().take(cap).enumerate() { unsafe { *beats.add(i) = v as i64; } } }
+    b.len()
+}

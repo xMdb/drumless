@@ -56,7 +56,8 @@ public enum StemFile {
             guard raw.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian == magic else { return nil }
             let n = Int(raw.loadUnaligned(fromByteOffset: 4, as: UInt64.self).littleEndian)
             let scale = Float(bitPattern: raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self).littleEndian)
-            guard n >= 0, d.count >= 20 + n * 4, scale > 0 else { return nil }
+            // n comes from the file: compare by division so a corrupt header can't overflow
+            guard n >= 0, n <= (d.count - 20) / 4, scale > 0, scale.isFinite else { return nil }
             let out = PCMStereo(count: n)
             let inv = 1 / scale
             let base = raw.baseAddress! + 20
