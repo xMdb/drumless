@@ -20,7 +20,7 @@ public final class StreamingSeparator {
         public var count: Int { drumlessL.count }
     }
 
-    /// Called for every new STFT frame with its mix band energies (48 values) — feeds live beat tracking.
+    /// Called for every new STFT frame with its mix band energies (48 values), for live beat tracking.
     public var onMixBands: ((Int, UnsafePointer<Float>) -> Void)?
     /// Called when a frame is resynthesised: (frame, drum bands[48], drumless chroma[12]).
     public var onSeparatedFrame: ((Int, UnsafePointer<Float>, UnsafePointer<Float>) -> Void)?

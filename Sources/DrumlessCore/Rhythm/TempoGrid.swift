@@ -168,80 +168,17 @@ public enum ConstantGridAnalyzer {
     }
 }
 
-// MARK: - Tempo knowledge from outside the audio
-
-/// A song's verified beatgrid, saved after it has been confirmed over a long stretch of the song.
-public struct CachedTempo: Codable, Equatable, Sendable {
-    public var bpm: Double
-    /// Time of the first downbeat, in seconds after the song's first audible sample (0 ≤ x < one bar).
-    public var firstDownbeat: Double
-    public var beatsPerBar: Int
-    public var savedAt: Date
-    public init(bpm: Double, firstDownbeat: Double, beatsPerBar: Int = 4, savedAt: Date = Date()) {
-        self.bpm = bpm; self.firstDownbeat = firstDownbeat; self.beatsPerBar = beatsPerBar; self.savedAt = savedAt
-    }
-    public var period: Double { 60 / bpm }
-}
-
-/// What is known about a song's tempo before listening.
-public enum TempoPrior: Equatable, Sendable {
-    /// Only the BPM (e.g. from Deezer, or a cached grid when the song isn't played from its start).
-    case bpm(Double)
-    /// A verified grid: the click can start with the song's first beat.
-    case grid(CachedTempo)
-    public var bpm: Double {
-        switch self { case .bpm(let b): return b; case .grid(let g): return g.bpm }
-    }
-}
-
-/// Verified beatgrids per song, stored as JSON (Application Support/Drumless/tempos.json).
-public final class TempoCache: @unchecked Sendable {
-    private let url: URL
-    private let lock = NSLock()
-    private var entries: [String: CachedTempo] = [:]
-
-    public init(directory: URL) {
-        url = directory.appendingPathComponent("tempos.json")
-        if let d = try? Data(contentsOf: url), let e = try? JSONDecoder().decode([String: CachedTempo].self, from: d) {
-            entries = e
-        }
-    }
-
-    public static func key(persistentID: String?, title: String, artist: String, duration: Double) -> String {
-        if let p = persistentID, !p.isEmpty { return "pid:" + p }
-        return "meta:\(title.lowercased())|\(artist.lowercased())|\(Int(duration.rounded()))"
-    }
-
-    public func get(_ key: String) -> CachedTempo? { lock.lock(); defer { lock.unlock() }; return entries[key] }
-
-    public func set(_ key: String, _ t: CachedTempo) {
-        lock.lock()
-        entries[key] = t
-        let snapshot = entries
-        lock.unlock()
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let d = try? JSONEncoder().encode(snapshot) { try? d.write(to: url, options: .atomic) }
-    }
-
-    public func removeAll() {
-        lock.lock(); entries = [:]; lock.unlock()
-        try? FileManager.default.removeItem(at: url)
-    }
-
-    public var count: Int { lock.lock(); defer { lock.unlock() }; return entries.count }
-}
-
 // MARK: - The live click grid
 
 /// Turns repeated whole-song tempo analyses into the click grid for live mode.
 ///
-/// * listening   — nothing is played until the beat is clear (a steady stretch of 8+ beats, or 4
-///                 beats matching a known BPM).
-/// * provisional — the click plays; the tempo may still be refined by tiny amounts as more of the
-///                 song is heard (shown as "≈ 128").
-/// * final       — the tempo is fixed for the rest of the song and never changes. "Follow the
-///                 song" only nudges the phase if a band drifts more than ~22 ms off the click.
-///                 A cached, verified grid starts here directly, from the song's first beat.
+/// * listening: nothing plays until the beat is clear (a steady stretch of 8+ beats, or 4 beats
+///   matching a known BPM).
+/// * provisional: the click plays, and the tempo may still move by tiny amounts as more of the
+///   song is heard (shown as "≈ 128").
+/// * final: the tempo is fixed for the rest of the song. "Follow the song" only nudges the phase
+///   if a band drifts more than ~22 ms off the click. A cached, verified grid starts here, from
+///   the song's first beat.
 ///
 /// Beats before `freezeBefore` (just ahead of what is being heard) never move, so nothing audible
 /// can jump.
@@ -499,7 +436,7 @@ public final class SongGridLock {
     }
 
     /// Phase for period `p` that keeps the click where it is unless the beats sit consistently
-    /// (within 25 ms) to one side of it — off-beats and fills can't drag it away.
+    /// (within 25 ms) to one side of it, so off-beats and fills can't drag it away.
     private func keptPhase(period p: Double, beats: [Double]) -> Double {
         let ref = grid.last ?? (beats.last ?? 0)
         return ConstantGridAnalyzer.adjustPhase(origin: ref, period: p, beats: beats)
@@ -561,7 +498,7 @@ public final class SongGridLock {
     }
 
     /// While provisional: follow the band continuously. A fitted curve t(j) through the recent beats
-    /// (against the click's own beat numbers j) predicts where beat j really falls — a long straight
+    /// (against the click's own beat numbers j) predicts where beat j really falls: a long straight
     /// line for a steady band, a local quadratic when the tempo is clearly moving. Tempo and phase are
     /// corrected only by statistically significant amounts, in steps too small to hear, and the fit
     /// doesn't depend on the click's own timing, so corrections never wind up.
@@ -746,67 +683,5 @@ enum GridMath {
             }
         }
         return inv
-    }
-}
-
-/// Tempos you set for a song yourself, and the online databases' answers (cached for 30 days,
-/// "not found" included, so a song isn't looked up again every time it plays).
-public final class SongTempoStore: @unchecked Sendable {
-    public struct Online: Codable, Equatable, Sendable {
-        public var bpm: Double?
-        public var sources: [String]
-        public var confirmed: Bool
-        public var at: Date
-        public init(bpm: Double?, sources: [String], confirmed: Bool, at: Date = Date()) {
-            self.bpm = bpm; self.sources = sources; self.confirmed = confirmed; self.at = at
-        }
-    }
-    private struct File: Codable { var overrides: [String: Double] = [:]; var online: [String: Online] = [:] }
-    private let url: URL
-    private let lock = NSLock()
-    private var data = File()
-    public static let onlineLifetime: TimeInterval = 30 * 24 * 3600
-
-    public init(directory: URL) {
-        url = directory.appendingPathComponent("tempo-extra.json")
-        if let d = try? Data(contentsOf: url), let f = try? JSONDecoder().decode(File.self, from: d) { data = f }
-    }
-
-    public func override(_ key: String) -> Double? { lock.lock(); defer { lock.unlock() }; return data.overrides[key] }
-    public func setOverride(_ key: String, _ bpm: Double?) {
-        lock.lock()
-        if let b = bpm, b >= 30, b <= 300 { data.overrides[key] = b } else { data.overrides[key] = nil }
-        let snap = data
-        lock.unlock()
-        save(snap)
-    }
-    public var overrideCount: Int { lock.lock(); defer { lock.unlock() }; return data.overrides.count }
-
-    public func online(_ key: String, now: Date = Date()) -> Online? {
-        lock.lock(); defer { lock.unlock() }
-        // "not found" may have been a network problem: ask again after two days
-        guard let o = data.online[key], now.timeIntervalSince(o.at) < (o.bpm == nil ? 2 * 24 * 3600 : Self.onlineLifetime) else { return nil }
-        return o
-    }
-    public func setOnline(_ key: String, _ o: Online) {
-        lock.lock()
-        data.online[key] = o
-        if data.online.count > 5000 {   // keep the file small: drop the oldest answers
-            let old = data.online.sorted { $0.value.at < $1.value.at }.prefix(data.online.count - 4000).map(\.key)
-            for k in old { data.online[k] = nil }
-        }
-        let snap = data
-        lock.unlock()
-        save(snap)
-    }
-
-    public func removeAll() {
-        lock.lock(); data = File(); lock.unlock()
-        try? FileManager.default.removeItem(at: url)
-    }
-
-    private func save(_ f: File) {
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if let d = try? JSONEncoder().encode(f) { try? d.write(to: url, options: .atomic) }
     }
 }

@@ -240,3 +240,39 @@ public final class OfflineSeparator {
         return Output(drumless: drumless, features: features)
     }
 }
+
+extension RhythmFeatures {
+    /// Features of a song whose stems are known (tests, and songs separated elsewhere): mix bands
+    /// from `mix`, drum bands from `drums`, chroma from `drumless`, framed exactly like
+    /// `OfflineSeparator`.
+    public static func extract(mix: PCMStereo, drums: PCMStereo, drumless: PCMStereo) -> RhythmFeatures {
+        let n = mix.count
+        let nf = Spec.frameCount(samples: n)
+        var f = RhythmFeatures(frames: nf)
+        let kernel = FrameKernel()
+        let NB = Spec.bins, B = BandAnalyzer.bandCount
+        let re = (0..<2).map { _ in UnsafeMutablePointer<Float>.allocate(capacity: NB) }
+        let im = (0..<2).map { _ in UnsafeMutablePointer<Float>.allocate(capacity: NB) }
+        let out = UnsafeMutablePointer<Float>.allocate(capacity: max(B, 12))
+        defer { re.forEach { $0.deallocate() }; im.forEach { $0.deallocate() }; out.deallocate() }
+        func mono(_ s: PCMStereo, _ i: Int, magnitude: Bool) {
+            for c in 0..<2 { kernel.analyze(s.channel(c), count: n, start: i * Spec.hop - Spec.nFFT, re: re[c], im: im[c]) }
+            for k in 0..<NB {
+                let r = 0.5 * (re[0][k] + re[1][k]), q = 0.5 * (im[0][k] + im[1][k])
+                if magnitude { kernel.mono[k] = (r * r + q * q).squareRoot() } else { kernel.power[k] = r * r + q * q }
+            }
+        }
+        for i in 0..<nf {
+            mono(mix, i, magnitude: false)
+            kernel.analyzer.bands(power: kernel.power, out: out)
+            for j in 0..<B { f.mixBands[i * B + j] = out[j] }
+            mono(drums, i, magnitude: false)
+            kernel.analyzer.bands(power: kernel.power, out: out)
+            for j in 0..<B { f.drumBands[i * B + j] = out[j] }
+            mono(drumless, i, magnitude: true)
+            kernel.analyzer.chroma(magnitude: kernel.mono, out: out)
+            for j in 0..<12 { f.chroma[i * 12 + j] = out[j] }
+        }
+        return f
+    }
+}

@@ -34,7 +34,7 @@ public enum Spec {
     }
 }
 
-/// Log-spaced band energies, chroma and spectral flux — the features used by the beat tracker.
+/// Log-spaced band energies, chroma and spectral flux: the beat tracker's features.
 public struct BandAnalyzer {
     public static let bandCount = 48
     public let edges: [(Int, Int)]

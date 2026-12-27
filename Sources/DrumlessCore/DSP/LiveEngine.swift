@@ -6,9 +6,10 @@ import Foundation
 /// 44.1 kHz, plus the beat-tracking features. The drum-mask network is run here through
 /// `DrumMaskPredictor` (Core ML in the app) whenever a model window is complete.
 ///
-/// Default layout: a model window every 16 frames (0.37 s), predictions need 8 frames (0.19 s) of
-/// future audio, and each frame averages two window predictions — about 0.85 s of latency
-/// (1.0 s worst case) plus inference time. With (128, 64, 1) it reproduces `StreamingSeparator`.
+/// The layout sets how often a model window starts, how much future audio a prediction needs and
+/// how many predictions each frame averages. `Layout.forModel` picks one from the measured
+/// inference time: Standard quality starts at (4, 8, 2), 0.46 s of latency plus inference time,
+/// and High at (4, 16, 4), 0.84 s. With (128, 64, 1) it reproduces `StreamingSeparator`.
 public final class LiveEngine {
     public struct Layout: Equatable, Sendable {
         public var center: Int
@@ -17,6 +18,15 @@ public final class LiveEngine {
         public init(center: Int, lookahead: Int, average: Int) {
             self.center = center; self.lookahead = lookahead; self.average = average
         }
+        /// 0.46 s: a window every 4 frames, 8 frames of look-ahead, 2 predictions per frame.
+        public static let fastest = Layout(center: 4, lookahead: 8, average: 2)
+        /// 0.65 s.
+        public static let balanced = Layout(center: 8, lookahead: 8, average: 2)
+        /// High quality, 0.84 s: each frame averages 4 predictions with 16+ frames of future audio.
+        public static let highQuality = Layout(center: 4, lookahead: 16, average: 4)
+        /// High quality for slower models, 1.02 s.
+        public static let highQualitySlower = Layout(center: 8, lookahead: 8, average: 4)
+        /// 1.02 s (the default until 2026-12).
         public static let lowLatency = Layout(center: 16, lookahead: 8, average: 2)
         public static let relaxed = Layout(center: 32, lookahead: 8, average: 1)
         public static let slowModel = Layout(center: 64, lookahead: 8, average: 1)
@@ -24,6 +34,26 @@ public final class LiveEngine {
         /// Worst-case latency in samples (excluding inference time).
         public var latencySamples: Int { (lookahead + average * center + 4) * Spec.hop }
         public var stepSeconds: Double { Double(center * Spec.hop) / Spec.sampleRate }
+        public var latencySeconds: Double { Double(latencySamples) / Spec.sampleRate }
+
+        /// The best layout for a model whose fastest measured window takes `inferenceSeconds`.
+        /// A window has to finish within a third of the window step, which leaves room for
+        /// slower windows and for other work on the Neural Engine (the thresholds of the original
+        /// three layouts follow the same rule).
+        public static func forModel(inferenceSeconds t: Double, quality: Quality) -> Layout {
+            let order: [Layout] = quality == .high
+                ? [.highQuality, .highQualitySlower, .lowLatency, .relaxed, .slowModel]
+                : [.fastest, .balanced, .lowLatency, .relaxed, .slowModel]
+            return order.first { t <= $0.stepSeconds / 3 } ?? .slowModel
+        }
+    }
+
+    /// Separation quality in live mode.
+    public enum Quality: String, Codable, CaseIterable, Sendable {
+        /// The lowest latency the Mac can run.
+        case standard
+        /// More look-ahead and more averaging: closer to the result for files, a little more latency.
+        case high
     }
 
     public let predictor: DrumMaskPredictor

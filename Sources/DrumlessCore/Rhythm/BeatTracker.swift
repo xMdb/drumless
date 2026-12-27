@@ -46,7 +46,7 @@ public enum BeatTracker {
     /// Onsets detected by spectral flux lead the perceived attack by ~10 ms with a 4096 window.
     public static let fluxLeadSeconds = 0.010
 
-    @inline(__always) static func bpmToLag(_ bpm: Double) -> Double { 60.0 * Spec.frameRate / bpm }
+    @inline(__always) public static func bpmToLag(_ bpm: Double) -> Double { 60.0 * Spec.frameRate / bpm }
     @inline(__always) static func lagToBPM(_ lag: Double) -> Double { 60.0 * Spec.frameRate / lag }
 
     @inline(__always) static func roundHalfUp(_ x: Double) -> Int { Int(floor(x + 0.5)) }
@@ -117,36 +117,15 @@ public enum BeatTracker {
     /// `startBPM`/`stdOctaves`: log-normal prior. Returns (bpm, lag in frames).
     public static func estimateTempoMetrical(_ env: [Double], startBPM: Double = 120, stdOctaves: Double = 0.8,
                                              minBPM lo: Double = 60, maxBPM hi: Double = 200) -> (bpm: Double, lag: Double) {
-        let n = env.count
         let fallback = (startBPM, bpmToLag(startBPM))
-        if n < 32 { return fallback }
-        let xs = smoothedCentred(env)
-        // lags up to 4 bars at 40 BPM (~6 s): the 8P term only counts for tempos above ~80 BPM
-        let acLen = min(n - 1, Int(4 * bpmToLag(40)) + 4)
-        if acLen < Int(bpmToLag(hi)) * 2 { return fallback }
-        var ac = TempoKernels.autocorrelation(xs, count: acLen)
-        guard ac[0] > 0 else { return fallback }
-        let a0 = ac[0]
-        for i in 0..<ac.count { ac[i] = max(0, ac[i] / a0) }
-        @inline(__always) func at(_ lag: Double) -> Double {
-            let i = Int(lag)
-            if i + 1 >= ac.count || lag < 1.5 { return 0 }
-            let f = lag - Double(i)
-            return ac[i] * (1 - f) + ac[i + 1] * f
-        }
-        let mults: [Double] = [0.25, 0.5, 1, 2, 4, 8]
-        let weights: [Double] = [0.5, 1, 1.5, 1, 0.7, 0.4]
-        let step = 0.25
-        let count = Int(((hi - lo) / step).rounded()) + 1
-        var scores = [Double](repeating: 0, count: count)
+        guard var scores = metricalScores(env, minBPM: lo, maxBPM: hi) else { return fallback }
+        let step = metricalStep
+        let count = scores.count
         let l2s = log2(startBPM)
         for c in 0..<count {
             let bpm = lo + Double(c) * step
-            let L = bpmToLag(bpm)
-            var s = 0.0
-            for (m, w) in zip(mults, weights) where m * L < Double(ac.count - 2) { s += w * at(m * L) }
             let z = (log2(bpm) - l2s) / stdOctaves
-            scores[c] = s * exp(-0.5 * z * z)
+            scores[c] = scores[c] * exp(-0.5 * z * z)
         }
         var k = 0
         for i in 1..<count where scores[i] > scores[k] { k = i }
@@ -158,6 +137,43 @@ public enum BeatTracker {
         }
         let bpm = lo + (Double(k) + off) * step
         return (bpm, bpmToLag(bpm))
+    }
+
+    /// BPM spacing of `metricalScores`.
+    public static let metricalStep = 0.25
+
+    /// The metrical tempo score of every BPM from lo to hi in `metricalStep` steps, before any
+    /// prior: autocorrelation credited at ¼, ½, 1, 2, 4 and 8 beats. Nil if the envelope is too
+    /// short or silent.
+    public static func metricalScores(_ env: [Double], minBPM lo: Double = 60, maxBPM hi: Double = 200) -> [Double]? {
+        let n = env.count
+        if n < 32 { return nil }
+        let xs = smoothedCentred(env)
+        // lags up to 4 bars at 40 BPM (~6 s): the 8P term only counts for tempos above ~80 BPM
+        let acLen = min(n - 1, Int(4 * bpmToLag(40)) + 4)
+        if acLen < Int(bpmToLag(hi)) * 2 { return nil }
+        var ac = TempoKernels.autocorrelation(xs, count: acLen)
+        guard ac[0] > 0 else { return nil }
+        let a0 = ac[0]
+        for i in 0..<ac.count { ac[i] = max(0, ac[i] / a0) }
+        @inline(__always) func at(_ lag: Double) -> Double {
+            let i = Int(lag)
+            if i + 1 >= ac.count || lag < 1.5 { return 0 }
+            let f = lag - Double(i)
+            return ac[i] * (1 - f) + ac[i + 1] * f
+        }
+        let mults: [Double] = [0.25, 0.5, 1, 2, 4, 8]
+        let weights: [Double] = [0.5, 1, 1.5, 1, 0.7, 0.4]
+        let step = metricalStep
+        let count = Int(((hi - lo) / step).rounded()) + 1
+        var scores = [Double](repeating: 0, count: count)
+        for c in 0..<count {
+            let L = bpmToLag(lo + Double(c) * step)
+            var s = 0.0
+            for (m, w) in zip(mults, weights) where m * L < Double(ac.count - 2) { s += w * at(m * L) }
+            scores[c] = s
+        }
+        return scores
     }
 
     /// Gaussian-smoothed (σ 1.5 frames), mean-removed envelope.
