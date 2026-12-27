@@ -7,7 +7,9 @@ import Foundation
 // estimated); they are synthetic, so they test the analysis, not the recordings.
 
 struct SynthPart {
-    enum Feel { case groove, light, none }
+    /// groove: kick, snare, hi-hats. ska: the same drums plus a loud chord stab on every off-beat
+    /// (the guitar "skank"), which pulls beat trackers towards the off-beats.
+    enum Feel { case groove, light, ska, none }
     var kind: SongSection.Kind
     var bars: Int
     /// nil: free time (no pulse)
@@ -111,8 +113,15 @@ func synthesizeSong(_ parts: [SynthPart], seed: UInt64 = 7) -> SynthSong {
                 tone(root - 12 + (k == 2 ? 7 : 0), from: bt, to: bt + beat * 0.9, amp: 0.06 * g, bright: false)
                 switch p.feel {
                 case .none: break
-                case .groove, .light:
+                case .groove, .light, .ska:
                     let dg: Float = (p.feel == .light ? 0.5 : 1) * g * (chorus ? 1.25 : 1)
+                    if p.feel == .ska {
+                        // short, bright, loud chord stabs on the "and"
+                        let off = bt + beat / 2
+                        tone(root + 12, from: off, to: off + 0.11, amp: 0.10 * g, bright: true)
+                        tone(root + 16, from: off, to: off + 0.11, amp: 0.08 * g, bright: true)
+                        tone(root + 19, from: off, to: off + 0.11, amp: 0.08 * g, bright: true)
+                    }
                     if k == 0 || (k == 2 && p.beatsPerBar == 4) { add(drums, kick, at: bt, gain: dg) }
                     if k % 2 == 1 { add(drums, snare, at: bt, gain: dg) }
                     add(drums, hat, at: bt, gain: dg)
@@ -242,9 +251,10 @@ func runStructureTests() {
 /// Feeds a song's features to the live tracker the way live mode does (separated features
 /// 0.8 s behind the mix), with a saved structure; returns the tracker after the whole song.
 func runLiveTracker(_ f: RhythmFeatures, songStart: Double, tempo: [TempoSegment]?, hold: Bool = false, introEnd: Double? = nil,
-                    outroStart: Double? = nil, settings: MetronomeSettings = MetronomeSettings()) -> LiveBeatTracker {
+                    outroStart: Double? = nil, prior: TempoPrior? = nil, settings: MetronomeSettings = MetronomeSettings()) -> LiveBeatTracker {
     let tr = LiveBeatTracker()
     tr.fromSongStart = true
+    if let p = prior { tr.setPrior(p, confident: true) }
     tr.setStructure(tempo: tempo, introEnd: introEnd, outroStart: outroStart, hold: hold)
     let B = BandAnalyzer.bandCount
     let lag = Int(0.8 * Spec.frameRate)

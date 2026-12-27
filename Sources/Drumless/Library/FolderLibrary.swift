@@ -104,7 +104,7 @@ struct FolderHit: Identifiable {
 final class FolderLibrary: ObservableObject {
     @Published private(set) var roots: [FolderRoot] = [] { didSet { searchCache = nil } }
     private var searchCache: (query: String, hits: [FolderHit])?
-    static let audioExtensions: Set<String> = ["flac", "mp3", "m4a", "aac", "alac", "wav", "wave", "aif", "aiff", "aifc", "caf", "m4b"]
+    nonisolated static let audioExtensions: Set<String> = ["flac", "mp3", "m4a", "aac", "alac", "wav", "wave", "aif", "aiff", "aifc", "caf", "m4b"]
     private let defaults = UserDefaults.standard
     private var scans: [String: Task<Void, Never>] = [:]
 
