@@ -11,8 +11,9 @@ final class ClickBank: @unchecked Sendable {
     init(_ sound: ClickSound) {
         self.sound = sound
         var b: [UnsafeMutablePointer<Float>] = [], l: [Int] = []
+        let custom = sound == .custom ? CustomClicks.levels() : nil
         for level in 0..<3 {
-            let s = ClickSynth.samples(sound, level: level)
+            let s = custom?[level] ?? ClickSynth.samples(sound, level: level)
             let p = UnsafeMutablePointer<Float>.allocate(capacity: max(1, s.count))
             s.withUnsafeBufferPointer { if let base = $0.baseAddress { p.initialize(from: base, count: s.count) } }
             b.append(p); l.append(s.count)
@@ -457,8 +458,9 @@ final class PlaybackEngine {
     }
 
     func setSchedule(_ s: ClickSchedule) { retire(shared.schedule); shared.setSchedule(s) }
-    func setClickSound(_ sound: ClickSound) {
-        if shared.bank.sound == sound { return }
+    /// `force`: rebuild even if the sound is the same (new custom samples).
+    func setClickSound(_ sound: ClickSound, force: Bool = false) {
+        if shared.bank.sound == sound && !force { return }
         retire(shared.bank); shared.setBank(ClickBank(sound))
     }
 
