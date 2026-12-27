@@ -18,60 +18,6 @@ enum TapError: LocalizedError {
     }
 }
 
-// MARK: - Core Audio property helpers
-
-extension AudioObjectID {
-    static let systemObject = AudioObjectID(kAudioObjectSystemObject)
-
-    func readProperty<T>(_ selector: AudioObjectPropertySelector, default value: T,
-                         qualifier: UnsafeRawPointer? = nil, qualifierSize: UInt32 = 0) throws -> T {
-        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        var err = AudioObjectGetPropertyDataSize(self, &address, qualifierSize, qualifier, &size)
-        guard err == noErr else { throw TapError.coreAudio("Reading property size", err) }
-        var v = value
-        err = withUnsafeMutablePointer(to: &v) { ptr in
-            AudioObjectGetPropertyData(self, &address, qualifierSize, qualifier, &size, ptr)
-        }
-        guard err == noErr else { throw TapError.coreAudio("Reading property", err) }
-        return v
-    }
-
-    func readString(_ selector: AudioObjectPropertySelector) throws -> String {
-        let s: CFString = try readProperty(selector, default: "" as CFString)
-        return s as String
-    }
-
-    static func processObject(for pid: pid_t) -> AudioObjectID? {
-        var p = pid
-        let obj: AudioObjectID? = withUnsafePointer(to: &p) { ptr in
-            try? AudioObjectID.systemObject.readProperty(kAudioHardwarePropertyTranslatePIDToProcessObject,
-                                                         default: AudioObjectID(kAudioObjectUnknown),
-                                                         qualifier: UnsafeRawPointer(ptr),
-                                                         qualifierSize: UInt32(MemoryLayout<pid_t>.size))
-        }
-        guard let o = obj, o != kAudioObjectUnknown else { return nil }
-        return o
-    }
-
-    static func processObjects() -> [AudioObjectID] {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
-                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(systemObject, &address, 0, nil, &size) == noErr, size > 0 else { return [] }
-        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(systemObject, &address, 0, nil, &size, &ids) == noErr else { return [] }
-        return ids
-    }
-
-    var processBundleID: String? { try? readString(kAudioProcessPropertyBundleID) }
-
-    static func defaultOutputDevice() throws -> AudioDeviceID {
-        try systemObject.readProperty(kAudioHardwarePropertyDefaultSystemOutputDevice, default: AudioDeviceID(kAudioObjectUnknown))
-    }
-}
-
 /// What a live capture listens to.
 enum CaptureSource: Equatable {
     case musicApp               // only the Music app (muted while captured)

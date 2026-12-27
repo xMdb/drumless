@@ -17,12 +17,7 @@ enum StemCache {
     static let formatVersion = 4
     static let maxBytes: Int64 = 8 * 1024 * 1024 * 1024
 
-    static var directory: URL? {
-        guard let base = try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true) else { return nil }
-        let d = base.appendingPathComponent("Drumless/Stems", isDirectory: true)
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        return d
-    }
+    static var directory: URL? { AppPaths.caches("Stems") }
 
     /// Cache key from path, size and modification date (FNV-1a 64).
     static func key(for url: URL) -> String? {

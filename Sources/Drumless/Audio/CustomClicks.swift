@@ -8,12 +8,7 @@ import UniformTypeIdentifiers
 enum CustomClicks {
     enum Role: String, CaseIterable { case accent, beat }
 
-    static var directory: URL? {
-        guard let base = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true) else { return nil }
-        let d = base.appendingPathComponent("Drumless/Clicks", isDirectory: true)
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        return d
-    }
+    static var directory: URL? { AppPaths.support("Clicks") }
 
     private static func file(_ role: Role) -> URL? { directory?.appendingPathComponent(role.rawValue + ".f32") }
     private static func nameFile(_ role: Role) -> URL? { directory?.appendingPathComponent(role.rawValue + ".name") }
