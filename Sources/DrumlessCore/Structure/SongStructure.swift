@@ -94,18 +94,6 @@ public struct SongStructure: Codable, Equatable, Sendable {
     /// More than one tempo (or a free-time stretch): the click follows the map.
     public var hasTempoChanges: Bool { tempo.count > 1 }
 
-    /// The tempo parts a single tempo (a database gives one per song) belongs to: those within
-    /// 4 % of it, allowing half and double time, or the parts with the closest tempo if none is
-    /// that near.
-    public func parts(nearBPM bpm: Double) -> [Int] {
-        func distance(_ b: Double) -> Double { [b, b * 2, b / 2].map { abs(log2($0 / bpm)) }.min() ?? 9 }
-        let timed = tempo.indices.filter { tempo[$0].bpm != nil }
-        let near = timed.filter { distance(tempo[$0].bpm!) < log2(1.04) }
-        if !near.isEmpty { return near }
-        guard let best = timed.map({ distance(tempo[$0].bpm!) }).min() else { return [] }
-        return timed.filter { distance(tempo[$0].bpm!) < best + 0.0015 }   // the closest tempo, in every part that has it
-    }
-
     /// The segment playing at time t.
     public func segment(at t: Double) -> TempoSegment? {
         guard var s = tempo.first else { return nil }

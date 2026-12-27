@@ -51,7 +51,6 @@ final class MusicAppBridge: @unchecked Sendable {
     private var compiled: [String: NSAppleScript] = [:]     // queue only
 
     var isRunning: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).isEmpty }
-    var processID: pid_t? { NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).first?.processIdentifier }
 
     /// Run Music commands in order, off the main thread, and wait for the result.
     func perform<T>(_ body: @escaping (MusicAppBridge) throws -> T) async throws -> T {
@@ -159,10 +158,6 @@ final class MusicAppBridge: @unchecked Sendable {
     func resume() throws { try run("with timeout of 4 seconds\ntell application \"Music\" to play\nend timeout") }
     func setPosition(_ seconds: Double) throws {
         try run("tell application \"Music\" to set player position to \(String(format: "%.3f", max(0, seconds)))")
-    }
-    func playerState() -> String {
-        guard isRunning, let d = try? run("tell application \"Music\" to get player state as string") else { return "stopped" }
-        return d.stringValue ?? "stopped"
     }
 
     func nowPlaying() throws -> NowPlaying? {

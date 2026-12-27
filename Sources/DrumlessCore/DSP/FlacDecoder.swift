@@ -23,14 +23,6 @@ public enum FlacDecoder {
         }
     }
 
-    public static func isFLAC(_ data: Data) -> Bool {
-        data.withUnsafeBytes { raw -> Bool in
-            guard let p = raw.bindMemory(to: UInt8.self).baseAddress, raw.count > 0 else { return false }
-            var i = DlFlacInfo()
-            return dl_flac_info(p, raw.count, &i) == 0
-        }
-    }
-
     public static func info(_ data: Data) throws -> Info {
         try data.withUnsafeBytes { raw -> Info in
             guard let p = raw.bindMemory(to: UInt8.self).baseAddress, raw.count > 0 else { throw Failure.notFLAC }

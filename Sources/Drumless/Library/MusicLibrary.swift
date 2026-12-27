@@ -18,12 +18,6 @@ struct LibraryTrack: Identifiable, Hashable, Sendable {
     /// Can be separated offline (instant replays, export, speed control).
     var isLocalPlayable: Bool { fileURL != nil && !isProtected }
 
-    var sourceLabel: String {
-        if isLocalPlayable { return "File" }
-        if isProtected && fileURL != nil { return "Apple Music (downloaded)" }
-        return "Apple Music"
-    }
-
     static func fileTrack(url: URL) -> LibraryTrack {
         LibraryTrack(id: "file:" + url.path, title: url.deletingPathExtension().lastPathComponent, artist: "", album: "",
                      duration: 0, fileURL: url, isProtected: false, isCloudOnly: false, bpm: 0, genre: "")

@@ -9,7 +9,6 @@ import Accelerate
 /// Uses vDSP on Apple platforms (scale factors calibrated at init), a portable radix-2 FFT elsewhere.
 public final class RealFFT {
     public let n: Int
-    public var binCount: Int { n / 2 + 1 }
     private let half: Int
 
     #if canImport(Accelerate)

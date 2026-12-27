@@ -624,7 +624,7 @@ do {
             if worst < 1e-6 && rate == inf.sampleRate && refs.count == ch * pcm.count { exact += 1 } else { print("  \(f.lastPathComponent): max error \(worst)") }
         } catch { print("  \(f.lastPathComponent): \(error)") }
     }
-    if !files.isEmpty { check(exact == files.count, "\(exact)/\(files.count) FLAC files decode bit-exactly (16/24-bit, 44.1–96 kHz, mono, all stereo modes, libFLAC and ffmpeg encoders)") }
+    if !files.isEmpty { check(exact == files.count, "\(exact)/\(files.count) FLAC files decode bit-exactly (16/24-bit, 44.1 to 96 kHz, mono, all stereo modes, libFLAC and ffmpeg encoders)") }
     var junk = Data(repeating: 0xFF, count: 100_000); junk.replaceSubrange(0..<4, with: Array("fLaC".utf8))
     check((try? FlacDecoder.decode(junk)) == nil, "garbage after a FLAC marker is refused, not crashed on")
 }

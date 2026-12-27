@@ -12,7 +12,7 @@ public enum Spec {
     public static let modelBins = 1536
     /// Time frames per network window.
     public static let modelFrames = 512
-    /// Bins averaged to extend the drum mask above `modelBins` (13.8 – 16.5 kHz).
+    /// Bins averaged to extend the drum mask above `modelBins` (13.8 to 16.5 kHz).
     public static let extensionBins = 256
     /// Spleeter's window-compensation factor for Hann @ 75 % overlap.
     public static let olaScale: Float = 2.0 / 3.0

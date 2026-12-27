@@ -49,7 +49,6 @@ public enum BeatTracker {
     @inline(__always) public static func bpmToLag(_ bpm: Double) -> Double { 60.0 * Spec.frameRate / bpm }
     @inline(__always) static func lagToBPM(_ lag: Double) -> Double { 60.0 * Spec.frameRate / lag }
 
-    @inline(__always) static func roundHalfUp(_ x: Double) -> Int { Int(floor(x + 0.5)) }
 
     /// Global tempo via autocorrelation with a log-normal prior (centre 120 BPM, σ = 1 octave).
     /// Returns (bpm, lag in frames).
