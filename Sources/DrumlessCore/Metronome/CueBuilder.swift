@@ -21,9 +21,11 @@ public enum CueBuilder {
     /// - hold: stretches where the click waits (intro, outro); their cues are dropped except in
     ///   the last bar before a hold ends (the count into the band).
     /// - loop: an active loop; the cue before its end names the section it goes back to.
-    /// - lengths: spoken length of each word (index = `CueWord.rawValue`).
+    /// - lengths: how long each word lasts after it is heard (index = `CueWord.rawValue`).
+    /// - leads: seconds from the start of each word's sample to where it is heard. The sample
+    ///   starts that much before its beat, so the word is heard on the beat.
     public static func cues(grid g: BeatGrid, sections: [SongSection], tempo: [TempoSegment], settings s: CueSettings,
-                            lengths: [Double] = [], hold: [Range<Double>] = [], loop: Range<Double>? = nil) -> ClickSchedule {
+                            lengths: [Double] = [], leads: [Double] = [], hold: [Range<Double>] = [], loop: Range<Double>? = nil) -> ClickSchedule {
         guard s.enabled, g.count > 1 else { return .empty }
         func len(_ w: CueWord) -> Double { w.rawValue < lengths.count && lengths[w.rawValue] > 0 ? lengths[w.rawValue] : defaultLength(w) }
         let bars = g.times.indices.filter { g.barPositions[$0] == 0 }
@@ -92,13 +94,22 @@ public enum CueBuilder {
             }
             out.append(e)
         }
-        return ClickSchedule(times: out.map(\.0), levels: out.map { UInt8($0.1.rawValue) })
+        return ClickSchedule(times: out.map { $0.0 - lead($0.1, leads) }, levels: out.map { UInt8($0.1.rawValue) })
     }
 
-    /// Spoken count for a count-in: "One, two, three, four" on its clicks.
-    public static func countIn(_ clicks: ClickSchedule, settings s: CueSettings) -> ClickSchedule {
-        guard s.enabled, s.countIn, clicks.count > 0 else { return .empty }
-        let words = (0..<clicks.count).compactMap { CueWord.count($0 + 1).map { UInt8($0.rawValue) } }
-        return ClickSchedule(times: Array(clicks.times.prefix(words.count)), levels: words)
+    static func lead(_ w: CueWord, _ leads: [Double]) -> Double {
+        w.rawValue < leads.count ? max(0, leads[w.rawValue]) : 0
+    }
+
+    /// Spoken count for a count-in: "One, two, three, four" on its beats, numbered by their
+    /// place in the bar (beat 1 first), each heard exactly on its beat.
+    public static func countIn(_ beats: ClickSchedule, settings s: CueSettings, leads: [Double] = []) -> ClickSchedule {
+        guard s.enabled, s.countIn, beats.count > 0 else { return .empty }
+        var t: [Double] = [], l: [UInt8] = []
+        for (i, x) in beats.times.enumerated() {
+            guard let w = CueWord.count(i + 1) else { break }
+            t.append(x - lead(w, leads)); l.append(UInt8(w.rawValue))
+        }
+        return ClickSchedule(times: t, levels: l)
     }
 }

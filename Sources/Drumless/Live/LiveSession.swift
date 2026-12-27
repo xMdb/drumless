@@ -55,6 +55,11 @@ final class LiveSession {
     var onSchedule: (@MainActor (ClickSchedule, [Double]) -> Void)?
     /// The song has ended: its features, for the structure analysis.
     var onSongFeatures: (@MainActor (LiveSongFeatures) -> Void)?
+    /// The count-in's beats (stream time), once decided: for its spoken count.
+    var onCountIn: (@MainActor (ClickSchedule) -> Void)?
+    /// Play a bar of clicks before the song when it starts from the beginning and its tempo and
+    /// beat 1 are saved (set before `start` or a restart). Adds a bar of delay behind Music.
+    var countInWanted = false
 
     private var tap: ProcessTap?
     private let captureRing = SPSCRing(channels: 2, minimumCapacity: 48_000 * 30)
@@ -231,6 +236,10 @@ final class LiveSession {
         consumedRaw.store(0)
         droppedRaw.store(0)
         endRaw.store(-1)
+        // the stream waits until the count-in is decided (the song's first sound is heard)
+        let wantCountIn = countInWanted && fromSongStart
+        engine.shared.livePrerollFrames.store(0)
+        engine.shared.liveHold.store(wantCountIn ? 1 : 0)
         let out = outputRing
         let consumed = consumedRaw
         let dropped = droppedRaw
@@ -256,6 +265,7 @@ final class LiveSession {
         let statusCallback = onStatus
         let scheduleCallback = onSchedule
         let featuresCallback = onSongFeatures
+        let countInCallback = onCountIn
         let structVer = structureVersion
         let structureSource = { [weak self] () -> (tempo: [TempoSegment]?, introEnd: Double?, outroStart: Double?, hold: Bool) in
             self?.currentStructure() ?? (nil, nil, nil, false)
@@ -266,12 +276,20 @@ final class LiveSession {
                 MainActor.assumeIsolated { statusCallback?(st) }
             }
         }
-        let scheduleSink = { (sched: ClickSchedule, bars: [Double]) in
+        let countInSink = { (ci: ClickSchedule) in
+            DispatchQueue.main.async {
+                guard runs.load() == run else { return }
+                MainActor.assumeIsolated { countInCallback?(ci) }
+            }
+        }
+        let scheduleSink = { (sched: ClickSchedule, bars: [Double], release: Bool) in
             // beats within 0.6 s of playback never change, which covers the hop to the main thread
             DispatchQueue.main.async {
                 guard runs.load() == run else { return }
                 engine.setLiveSchedule(sched)
                 MainActor.assumeIsolated { scheduleCallback?(sched, bars) }
+                // the count-in's clicks and words are in place: the stream may start
+                if release { shared.liveHold.store(0) }
             }
         }
         let featuresSink = { (f: LiveSongFeatures) in
@@ -309,6 +327,10 @@ final class LiveSession {
             var lastStatus = Date.distantPast
             var errorText: String? = nil
             var endSample: Int? = nil       // stream end once the song has finished
+            var countInPending = wantCountIn
+            var countInPlan: LiveCountIn.Plan? = nil   // the count-in, once decided
+            var releaseHold = false                     // start the stream with the next schedule sent
+            countInSink(.empty)                         // no count-in until this stream decides one
             while stop.load() == 0 {
                 let pv = priorVer.load()
                 if pv != lastPrior { lastPrior = pv; let (p, c) = priorSource(); tracker.setPrior(p, confident: c) }
@@ -354,6 +376,26 @@ final class LiveSession {
                     dropped.add(Int64(n))
                 }
                 if tracker.songStart == nil, let s = sep.firstAudibleSample { tracker.setSongStart(Double(s) / Spec.sampleRate) }
+                if countInPending {
+                    if let s0 = tracker.songStart {
+                        countInPending = false
+                        let (set, _) = settingsSource()
+                        let st = structureSource()
+                        let heldIntro = st.hold && (st.introEnd ?? 0) > 0.5   // the held intro counts the band in itself
+                        if !heldIntro, case .grid(let g)? = priorSource().0, let ci = LiveCountIn.make(songStart: s0, grid: g, settings: set) {
+                            countInPlan = ci
+                            shared.livePrerollFrames.store(Int64(ci.preroll * Spec.sampleRate))
+                            countInSink(ci.beats)
+                            lastRevision = -1   // send the schedule with the count-in now
+                            releaseHold = true
+                        } else {
+                            shared.liveHold.store(0)
+                        }
+                    } else if Double(sep.streamSamples) / Spec.sampleRate > 4 {
+                        countInPending = false   // nothing audible yet: no count-in
+                        shared.liveHold.store(0)
+                    }
+                }
                 // click grid: advanced every ~0.25 s of audio, or when the settings change
                 let (s, sv) = settingsSource()
                 tracker.playbackSeconds = Double(shared.livePosition.load()) / Spec.sampleRate
@@ -371,7 +413,8 @@ final class LiveSession {
                 if tracker.revision != lastRevision || sv != lastSettings {
                     lastRevision = tracker.revision
                     lastSettings = sv
-                    scheduleSink(tracker.schedule(s), tracker.barLines(s))
+                    scheduleSink(LiveCountIn.merged(countInPlan, tracker.schedule(s)), tracker.barLines(s), releaseHold)
+                    releaseHold = false
                 }
                 let now = Date()
                 if now.timeIntervalSince(lastStatus) > 0.25 {

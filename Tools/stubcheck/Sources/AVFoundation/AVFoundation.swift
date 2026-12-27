@@ -50,7 +50,9 @@ open class AVSpeechSynthesisVoice: NSObject {
     open var identifier: String { "" }
     open var name: String { "" }
     open var language: String { "" }
+    open var quality: AVSpeechSynthesisVoiceQuality { .default }
 }
+public enum AVSpeechSynthesisVoiceQuality: Int, Sendable { case `default` = 1, enhanced, premium }
 open class AVSpeechUtterance: NSObject {
     public init(string: String) { super.init() }
     open var voice: AVSpeechSynthesisVoice?

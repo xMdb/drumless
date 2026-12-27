@@ -109,8 +109,18 @@ private struct ClickSettings: View {
                     }
                     Toggle("Say \"tempo change\" before a tempo change", isOn: $model.cues.tempoChanges)
                     Picker("Voice", selection: $model.cues.voiceID) {
-                        Text("System default").tag(String?.none)
+                        Text("Best installed voice").tag(String?.none)
                         ForEach(CueVoice.voices(), id: \.id) { v in Text(v.name).tag(String?.some(v.id)) }
+                    }
+                    if CueVoice.isBasic(model.cues.voiceID) {
+                        Caption("This is a basic voice. For a natural one, download a Premium or Enhanced English voice in System Settings › Accessibility › Spoken Content › System voice › Manage Voices, then pick it here.")
+                    }
+                    HStack {
+                        Button("Use your own recordings…") { model.importCueRecordings() }
+                        if model.cueRecordingCount > 0 {
+                            Button("Remove recordings") { model.clearCueRecordings() }
+                            Text("\(model.cueRecordingCount) words recorded").foregroundStyle(.secondary)
+                        }
                     }
                     HStack {
                         Text("Cue volume")
@@ -118,7 +128,7 @@ private struct ClickSettings: View {
                     }
                 }
                 .disabled(!model.cues.enabled)
-                Caption(model.cueVoice.problem ?? "Like an Ableton guide track: \"Chorus, two, three, four\" in the bar before the chorus. Cues play wherever the click plays. Songs need a song map (sections) for section names.")
+                Caption(model.cueVoice.problem ?? "Like an Ableton guide track: \"Chorus, two, three, four\" in the bar before the chorus. Each word is fitted to the tempo and heard exactly on its beat. Cues play wherever the click plays. Songs need a song map (sections) for section names.")
             }
         }
         .formStyle(.grouped)

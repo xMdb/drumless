@@ -82,6 +82,8 @@ extension AppModel {
     }
 
     var displayBPM: Double? {
+        // a song with several tempos shows the tempo of the part playing
+        if tempoPart != nil { return tempoPartBPM }
         if mode == .live { return liveStatus.bpm.map { metronome.mode == .steady ? (metronome.manualBPM ?? $0) : $0 } }
         guard let a = analysis else { return nil }
         return MetronomeBuilder.displayBPM(a, metronome)
@@ -269,8 +271,43 @@ extension AppModel {
     func cuesChanged(old: CueSettings) {
         if let d = try? JSONEncoder().encode(cues) { save("cues", d) }
         applyGains()
-        if cues.voiceID != old.voiceID || (cues.enabled && !cueVoice.isReady) { cueVoice.prepare(voiceID: cues.voiceID) { [weak self] bank in self?.engine.setCueBank(bank); self?.rebuildSchedule() } }
+        if cues.voiceID != old.voiceID || (cues.enabled && !cueVoice.isReady) { cueVoice.prepare(voiceID: cues.voiceID) { [weak self] bank in self?.cueBankReady(bank) } }
         rebuildSchedule()
         if mode == .live { rebuildLiveCues(schedule: liveSchedule, bars: liveBars) }
+    }
+
+    /// New cue samples (another voice, your recordings, or fitted to a new tempo): place the
+    /// cues again with their timings.
+    func cueBankReady(_ bank: SampleBank) {
+        engine.setCueBank(bank)
+        if mode == .live { rebuildLiveCues(schedule: liveSchedule, bars: liveBars) } else { rebuildSchedule() }
+    }
+
+    /// Words you recorded yourself, from a folder of audio files named after the words.
+    func importCueRecordings() {
+        let p = NSOpenPanel()
+        p.title = "Use your own recordings"
+        p.message = "Pick a folder of audio files named after the words: 1 to 12 (or one to twelve), intro, verse, pre-chorus, chorus, bridge, solo, instrumental, breakdown, interlude, outro, ending, next part, tempo change."
+        p.canChooseDirectories = true
+        p.canChooseFiles = false
+        p.allowsMultipleSelection = false
+        guard p.runModal() == .OK, let url = p.url else { return }
+        let r = CueRecordings.importFolder(url)
+        cueRecordingCount = CueRecordings.recordedWords().count
+        if r.matched.isEmpty {
+            alertMessage = "No recordings were added. Name each file after its word, such as 1.wav, chorus.wav or tempo change.wav."
+        } else if !r.unmatched.isEmpty || !r.failed.isEmpty {
+            var parts: [String] = ["Added \(r.matched.count) recorded words."]
+            if !r.unmatched.isEmpty { parts.append("These names match no word: \(r.unmatched.prefix(6).joined(separator: ", ")).") }
+            if !r.failed.isEmpty { parts.append("These files couldn't be read: \(r.failed.prefix(6).joined(separator: ", ")).") }
+            alertMessage = parts.joined(separator: " ")
+        }
+        cueVoice.reloadRecordings(voiceID: cues.voiceID)
+    }
+
+    func clearCueRecordings() {
+        CueRecordings.clear()
+        cueRecordingCount = 0
+        cueVoice.reloadRecordings(voiceID: cues.voiceID)
     }
 }

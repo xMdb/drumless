@@ -26,5 +26,7 @@ open(sys.argv[2], 'w').write(s)
 PY
 sed 's/^@main$//' "$A/App/DrumlessApp.swift" > "$D/DrumlessApp.swift"
 cd "$HERE"
-if swift build 2>&1 | tee /tmp/stubcheck.log | grep -E "error:"; then echo "Type check failed."; exit 1; fi
+status=0
+swift build > /tmp/stubcheck.log 2>&1 || status=$?
+if grep -E "error:" /tmp/stubcheck.log || [ $status -ne 0 ]; then echo "Type check failed."; exit 1; fi
 echo "The app type-checks."

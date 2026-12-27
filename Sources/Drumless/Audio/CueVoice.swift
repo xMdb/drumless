@@ -4,30 +4,72 @@ import Foundation
 
 /// The spoken cue words, rendered once per voice with the Mac's speech synthesiser into sample
 /// buffers (nothing leaves the Mac), trimmed, levelled and kept in Caches/Drumless/Cues so later
-/// launches load them at once.
+/// launches load them at once. Words you recorded yourself replace the spoken ones.
+///
+/// The words are then fitted to the click's tempo (`fit`): each starts a little before its beat
+/// so it is heard on the beat, and words longer than a beat are made shorter.
 @MainActor
 final class CueVoice {
-    /// Spoken length of each word in seconds (index = `CueWord.rawValue`).
+    /// How long each word lasts after it is heard, in seconds (index = `CueWord.rawValue`).
     private(set) var lengths: [Double] = []
+    /// Seconds from the start of each word to where it is heard.
+    private(set) var leads: [Double] = []
     private(set) var isReady = false
+    /// The words as rendered (or recorded), before fitting.
+    private var raw: [[Float]] = []
+    /// The tempo the current words are fitted to.
+    private var fittedBPM: Double?
+    /// The tempo asked for last (fitted again when the words change).
+    private var wantedBPM = 120.0
+    private var fitting = false
+    private var onBank: (@MainActor (SampleBank) -> Void)?
     /// Why there are no cues (no voice installed).
     private(set) var problem: String?
     private var synth: AVSpeechSynthesizer?
     private var generation = 0
 
-    /// English voices installed on this Mac.
+    /// English voices installed on this Mac, best first: Premium and Enhanced voices sound far
+    /// more natural than the default ones (download them in System Settings › Accessibility ›
+    /// Spoken Content › System voice › Manage Voices).
     static func voices() -> [(id: String, name: String)] {
         AVSpeechSynthesisVoice.speechVoices()
             .filter { $0.language.hasPrefix("en") }
-            .map { ($0.identifier, "\($0.name) (\($0.language))") }
-            .sorted { $0.1 < $1.1 }
+            .sorted { a, b in
+                a.quality.rawValue != b.quality.rawValue ? a.quality.rawValue > b.quality.rawValue : a.name < b.name
+            }
+            .map { ($0.identifier, "\($0.name) (\($0.language))\(qualityLabel($0.quality))") }
+    }
+
+    private static func qualityLabel(_ q: AVSpeechSynthesisVoiceQuality) -> String {
+        switch q {
+        case .premium: return ", Premium"
+        case .enhanced: return ", Enhanced"
+        default: return ""
+        }
+    }
+
+    /// The best English voice installed (for the default setting).
+    static func bestVoice() -> AVSpeechSynthesisVoice? {
+        let en = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
+        let best = en.max { a, b in
+            a.quality.rawValue != b.quality.rawValue ? a.quality.rawValue < b.quality.rawValue : a.language != "en-US" && b.language == "en-US"
+        }
+        if let b = best, b.quality.rawValue > AVSpeechSynthesisVoiceQuality.default.rawValue { return b }
+        return AVSpeechSynthesisVoice(language: "en-US") ?? best
+    }
+
+    /// Whether the voice in use is a default-quality one (worth suggesting a better download).
+    static func isBasic(_ voiceID: String?) -> Bool {
+        let v = voiceID.flatMap { AVSpeechSynthesisVoice(identifier: $0) } ?? bestVoice()
+        return (v?.quality.rawValue ?? 0) <= AVSpeechSynthesisVoiceQuality.default.rawValue
     }
 
     /// Renders (or loads) the words for a voice; `done` gets the sample bank.
     func prepare(voiceID: String?, done: @escaping @MainActor (SampleBank) -> Void) {
         generation += 1
         let gen = generation
-        let voice = voiceID.flatMap { AVSpeechSynthesisVoice(identifier: $0) } ?? AVSpeechSynthesisVoice(language: "en-US")
+        onBank = done
+        let voice = voiceID.flatMap { AVSpeechSynthesisVoice(identifier: $0) } ?? Self.bestVoice()
         guard let v = voice else { problem = "No English voice is installed (System Settings › Accessibility › Spoken Content)."; return }
         let file = AppPaths.caches("Cues").appendingPathComponent(Self.fileName(v.identifier))
         if let words = Self.load(file), words.count == CueWord.allCases.count {
@@ -48,7 +90,7 @@ final class CueVoice {
             }
             let u = AVSpeechUtterance(string: CueWord(rawValue: words.count)!.text)
             u.voice = v
-            u.rate = 0.56
+            u.rate = 0.52
             u.volume = 1
             let box = WordBox()
             let index = words.count
@@ -72,13 +114,52 @@ final class CueVoice {
         next()
     }
 
-    private func finish(_ words: [[Float]], gen: Int, done: @MainActor (SampleBank) -> Void) {
+    private func finish(_ words: [[Float]], gen: Int, done: @escaping @MainActor (SampleBank) -> Void) {
         guard gen == generation else { return }
-        lengths = words.map { Double($0.count) / Spec.sampleRate }
+        // your own recordings replace the spoken words
+        let own = CueRecordings.load()
+        raw = words.enumerated().map { i, w in i < own.count && own[i].count > 1 ? own[i] : w }
         isReady = true
         problem = nil
         synth = nil
-        done(SampleBank(name: "cues", samples: words))
+        onBank = done
+        fittedBPM = nil
+        refit()
+    }
+
+    /// Fits the words to `bpm` (in the background) unless they already fit a tempo within 3 %.
+    /// `done` gets the new sample bank, after `lengths` and `leads` have changed.
+    func fit(bpm: Double, done: @escaping @MainActor (SampleBank) -> Void) {
+        guard bpm.isFinite, bpm >= 30, bpm <= 320 else { return }
+        onBank = done
+        wantedBPM = bpm
+        if let f = fittedBPM, abs(f - bpm) / bpm < 0.03 { return }
+        refit()
+    }
+
+    private func refit() {
+        guard isReady, !raw.isEmpty, !fitting else { return }
+        fitting = true
+        let bpm = wantedBPM, words = raw, gen = generation
+        Task.detached(priority: .userInitiated) {
+            let f = CueFitting.fit(words, beat: 60 / bpm)
+            await MainActor.run {
+                self.fitting = false
+                guard gen == self.generation else { return }
+                self.fittedBPM = bpm
+                self.leads = f.leads
+                self.lengths = f.lengths
+                self.onBank?(SampleBank(name: "cues", samples: f.words))
+                // the tempo moved on while fitting
+                if abs(self.wantedBPM - bpm) / bpm >= 0.03 { self.refit() }
+            }
+        }
+    }
+
+    /// Your recordings changed: use them (or the voice again) from now on.
+    func reloadRecordings(voiceID: String?) {
+        fittedBPM = nil
+        if let done = onBank { prepare(voiceID: voiceID, done: done) }
     }
 
     /// 44.1 kHz, silence trimmed (the word starts on its beat), peak at -3 dBFS, short fades.
@@ -110,7 +191,7 @@ final class CueVoice {
     nonisolated static func fileName(_ id: String) -> String {
         var h: UInt64 = 0xcbf2_9ce4_8422_2325
         for b in id.utf8 { h ^= UInt64(b); h = h &* 0x100_0000_01b3 }
-        return String(format: "%016llx-v1.f32", h)
+        return String(format: "%016llx-v2.f32", h)
     }
 
     /// File: word count, then for each word its sample count and samples (all little-endian).

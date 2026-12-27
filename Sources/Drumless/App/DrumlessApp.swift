@@ -38,8 +38,6 @@ struct DrumlessApp: App {
                 Divider()
                 Button("Skip Intro") { model.skipIntro() }.keyboardShortcut("i", modifiers: [.command, .option])
                     .disabled(model.structure?.introEnd == nil)
-                Button("Skip Outro") { model.skipOutro() }.keyboardShortcut("o", modifiers: [.command, .option])
-                    .disabled(model.structure?.outroStart == nil)
                 Button("Next Section") { model.nextSection() }.keyboardShortcut(.rightArrow, modifiers: [.command, .option])
                 Button("Previous Section") { model.previousSection() }.keyboardShortcut(.leftArrow, modifiers: [.command, .option])
             }

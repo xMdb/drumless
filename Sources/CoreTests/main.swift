@@ -868,8 +868,10 @@ if let input = readFloats(dir + "/input.f32"),
 
 runPlaybackTests()
 runFeatureTests()
+runCueTimingTests()
 if ProcessInfo.processInfo.environment["DL_QUICK"] == nil { runStructureTests() }
 runLiveMapTests()
+runMultiTempoTests()
 
 print(failures == 0 ? "\nALL TESTS PASSED" : "\n\(failures) FAILURE(S)")
 exit(failures == 0 ? 0 : 1)

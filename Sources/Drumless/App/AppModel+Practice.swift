@@ -47,7 +47,6 @@ extension AppModel {
         case .drumsOnOff: drumVolume = drumVolume > 0.01 ? 0 : 1
         case .loopOnOff: if loopA != nil && loopB != nil { loopEnabled.toggle() }
         case .skipIntro: skipIntro()
-        case .skipOutro: skipOutro()
         case .nextSection: nextSection()
         case .previousSection: previousSection()
         case .beatOneHere: setDownbeatHere()

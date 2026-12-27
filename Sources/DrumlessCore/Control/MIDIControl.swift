@@ -2,7 +2,7 @@ import Foundation
 
 /// What a MIDI message can do in Drumless.
 public enum MIDIAction: String, Codable, CaseIterable, Sendable, Identifiable {
-    case playPause, restart, tapTempo, clickOnOff, drumsOnOff, loopOnOff, skipIntro, skipOutro,
+    case playPause, restart, tapTempo, clickOnOff, drumsOnOff, loopOnOff, skipIntro,
          nextSection, previousSection, beatOneHere, halfTime, doubleTime, cuesOnOff
     public var id: String { rawValue }
     public var name: String {
@@ -14,7 +14,6 @@ public enum MIDIAction: String, Codable, CaseIterable, Sendable, Identifiable {
         case .drumsOnOff: return "Original drums on or off"
         case .loopOnOff: return "Loop on or off"
         case .skipIntro: return "Skip intro"
-        case .skipOutro: return "Skip outro"
         case .nextSection: return "Next section"
         case .previousSection: return "Previous section"
         case .beatOneHere: return "Beat 1 here"

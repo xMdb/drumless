@@ -74,7 +74,7 @@ final class AppModel: ObservableObject {
     /// Spoken counts and section cues (see CueSettings).
     @Published var cues = CueSettings() { didSet { cuesChanged(old: oldValue) } }
     @Published var speed: Double = 1 { didSet { if mode != .live { engine.setRate(speed) } } }
-    @Published var countIn = true { didSet { save("countIn", countIn) } }
+    @Published var countIn = true { didSet { save("countIn", countIn); live?.countInWanted = countIn } }
     @Published var autoPlay = true { didSet { save("autoPlay", autoPlay) } }
     @Published var snapLoopToBeats = true { didSet { save("snapLoop", snapLoopToBeats) } }
     @Published var loopA: Double?
@@ -150,14 +150,20 @@ final class AppModel: ObservableObject {
     var parkedLive: LiveSession?
     /// Bar lines of the live click (stream time), for the cues.
     var liveBars: [Double] = []
+    /// The live count-in's beats (stream time), when this play has one.
+    var liveCountInBeats: ClickSchedule = .empty
+    /// How many cue words you have recorded yourself.
+    @Published var cueRecordingCount = CueRecordings.recordedWords().count
     /// Song maps (tempo map, sections, intro and outro) per song.
     let structures = SongStructureStore(directory: AppPaths.support())
     /// The song map of the song playing.
     @Published var structure: SongStructure?
     /// Keep the click quiet through intro and outro, and leave them out of tempo detection.
     @Published var holdIntroOutro = true { didSet { save("holdIntroOutro", holdIntroOutro); structureChanged() } }
-    /// Tempo changes heard so far on a first live play.
-    @Published var liveTempoLog: [(time: Double, bpm: Double)] = []
+    /// The tempo-map part playing now, when the click follows a map with several tempos (files
+    /// with tempo changes; Apple Music songs always follow what is heard). Updated by the UI tick
+    /// on change only.
+    @Published var tempoPart: Int?
     /// Loudness outline of the live song, collected while it plays.
     @Published var liveOutline: [Float] = []
     /// A short note shown when a song map was saved.
@@ -233,7 +239,7 @@ final class AppModel: ObservableObject {
         }
         engine.setClickSound(metronome.sound)
         applyGains()
-        if cues.enabled { cueVoice.prepare(voiceID: cues.voiceID) { [weak self] bank in self?.engine.setCueBank(bank); self?.rebuildSchedule() } }
+        if cues.enabled { cueVoice.prepare(voiceID: cues.voiceID) { [weak self] bank in self?.cueBankReady(bank) } }
         engine.onClickOutputLost = { [weak self] in MainActor.assumeIsolated { self?.clickOutputLost() } }
         restoreClickOutput()
         quitObserver = NotificationCenter.default.addObserver(forName: .drumlessWillQuit, object: nil, queue: .main) { [weak self] _ in

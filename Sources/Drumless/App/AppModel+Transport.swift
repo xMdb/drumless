@@ -23,9 +23,12 @@ extension AppModel {
                 let N = max(1, metronome.beatsPerBar)
                 if let tb = beats.first(where: { $0 >= start - 0.001 }) {
                     let period = MetronomeBuilder.period(near: tb, in: schedule)
-                    let p0 = tb - Double(N) * period
+                    // the count-in starts a little early, so the first word can start before its beat
+                    let p0 = tb - Double(N) * period - CueFitting.maxLead
                     let ci = MetronomeBuilder.countIn(endingAt: tb, period: period, beatsPerBar: N)
-                    engine.play(from: Int(start * Spec.sampleRate), countIn: ci, countInCues: CueBuilder.countIn(ci, settings: cues),
+                    fitCueVoice(to: ci)
+                    engine.play(from: Int(start * Spec.sampleRate), countIn: ci,
+                                countInCues: CueBuilder.countIn(ci, settings: cues, leads: cueVoice.leads),
                                 countInSeconds: max(0, start - p0))
                 } else {
                     engine.play(from: Int(start * Spec.sampleRate), countIn: nil, countInSeconds: 0)
@@ -121,7 +124,6 @@ extension AppModel {
         track = nil
         analysis = nil
         structure = nil
-        liveTempoLog = []
         liveOutline = []
         liveBars = []
         structureNote = nil
@@ -179,7 +181,7 @@ extension AppModel {
     }
 
     func tick() {
-        defer { updateBeatLight(); notePractice() }
+        defer { updateBeatLight(); notePractice(); updateTempoPart() }
         switch mode {
         case .offline:
             if isPlaying {

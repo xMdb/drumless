@@ -89,12 +89,14 @@ extension URL {
 public let F_RDAHEAD: Int32 = 45
 open class NSColor: NSObject {
     public static let controlAccentColor = NSColor(), labelColor = NSColor(), secondaryLabelColor = NSColor(), white = NSColor()
+    public override init() { super.init() }
+    public init(srgbRed: Double, green: Double, blue: Double, alpha: Double) { super.init() }
     open func withAlphaComponent(_ a: Double) -> NSColor { self }
     open func setFill() {}
     open func setStroke() {}
 }
 open class NSFont: NSObject {
-    public struct Weight { public static let heavy = Weight(), semibold = Weight(), bold = Weight(), medium = Weight() }
+    public struct Weight { public static let heavy = Weight(), semibold = Weight(), bold = Weight(), medium = Weight(), regular = Weight() }
     open class func systemFont(ofSize: Double, weight: Weight) -> NSFont { NSFont() }
     open class func monospacedDigitSystemFont(ofSize: Double, weight: Weight) -> NSFont { NSFont() }
 }

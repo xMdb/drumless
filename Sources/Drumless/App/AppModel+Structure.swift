@@ -21,6 +21,37 @@ extension AppModel {
         return t
     }
 
+    /// The click follows a tempo map with several tempos: a file whose song map has tempo
+    /// changes. (Apple Music songs follow what is heard.)
+    var followsTempoMap: Bool {
+        guard let s = structure, s.tempo.count > 1, metronome.mode == .followSong, manualTempoOff else { return false }
+        return mode == .offline
+    }
+    /// No typed or tapped tempo is overriding the click.
+    private var manualTempoOff: Bool { metronome.manualBPM == nil }
+
+    /// Keeps `tempoPart` current (called by the UI tick; publishes only when the part changes).
+    func updateTempoPart() {
+        var p: Int? = nil
+        if followsTempoMap, let s = structure {
+            let t = songTime(position)
+            p = s.tempo.lastIndex { $0.start <= t + 0.01 } ?? 0
+        }
+        if p != tempoPart { tempoPart = p }
+    }
+
+    /// The tempo of the part playing now (nil: free time, or no map with several tempos).
+    var tempoPartBPM: Double? {
+        guard let i = tempoPart, let s = structure, s.tempo.indices.contains(i) else { return nil }
+        return s.tempo[i].bpm.map { $0 * metronome.tempoMultiplier }
+    }
+
+    /// "part 2 of 3", for the tempo captions.
+    var tempoPartText: String? {
+        guard let i = tempoPart, let n = structure?.tempo.count else { return nil }
+        return "part \(i + 1) of \(n)"
+    }
+
     /// Stretches (song time) the click waits through when "hold through intro and outro" is on.
     var holdRanges: [Range<Double>] {
         guard holdIntroOutro, let s = structure else { return [] }
@@ -43,7 +74,7 @@ extension AppModel {
     /// The saved structure of the song about to play (nil: none yet).
     func loadStructure(key: String?, duration: Double) {
         structure = key.flatMap { structures.get($0) }
-        liveTempoLog = []
+        tempoPart = nil
         liveOutline = []
         pushStructureToLive()
     }
@@ -64,11 +95,13 @@ extension AppModel {
         pushStructureToLive()
     }
 
-    /// The live tracker gets the saved tempo map (map mode), intro, outro and the hold setting.
+    /// The live tracker gets the saved intro, outro and the hold setting (not the tempo map).
     func pushStructureToLive() {
         guard let l = live else { return }
         let s = structure
-        l.setStructure(tempo: s?.tempo, introEnd: s?.introEnd, outroStart: s?.outroStart, hold: holdIntroOutro)
+        // Apple Music: the click always follows what it hears (a saved map's tempo isn't used;
+        // the intro and outro are)
+        l.setStructure(tempo: nil, introEnd: s?.introEnd, outroStart: s?.outroStart, hold: holdIntroOutro)
     }
 
     /// A live song has ended: analyse the whole of it (features only, no audio) and save its
@@ -114,13 +147,6 @@ extension AppModel {
         if v > liveOutline[i] { liveOutline[i] = v }
     }
 
-    /// Tempo changes heard on a first live play, as they happen.
-    func noteLiveTempo(_ st: LiveStatus) {
-        guard mode == .live, st.locked, let b = st.bpm else { return }
-        if let last = liveTempoLog.last, abs(last.bpm / b - 1) < 0.02 { return }
-        liveTempoLog.append((songTime(position), b))
-    }
-
     // MARK: - commands
 
     /// Start one bar before the intro ends, so the click counts you in.
@@ -131,21 +157,6 @@ extension AppModel {
         if !isPlaying { play() }
     }
 
-    /// The outro is the end: files stop (or go on to the next song of the folder), live songs end.
-    func skipOutro() {
-        guard structure?.outroStart != nil else { return }
-        if mode == .live {
-            let d = duration
-            MusicAppBridge.shared.send { try $0.setPosition(max(0, d - 0.3)) }
-            return
-        }
-        if let ctx = folderContext, let next = folders.next(after: ctx.file, in: ctx.root).first {
-            playFolderFile(next, root: ctx.root)
-        } else {
-            pause()
-            seek(to: duration)
-        }
-    }
 
     func jump(toSection i: Int) {
         guard let s = structure, s.sections.indices.contains(i) else { return }
@@ -269,25 +280,39 @@ extension AppModel {
 
     /// Spoken cues for a song stored as a file (song time).
     func rebuildCues(grid: BeatGrid) {
+        fitCueVoice(to: schedule)
         guard cues.enabled, let s = structure else { engine.setCues(.empty); return }
         let loop: Range<Double>? = loopEnabled ? (loopA ?? 0)..<(loopB ?? 0) : nil
         let c = CueBuilder.cues(grid: grid, sections: s.sections, tempo: s.tempo, settings: cues, lengths: cueVoice.lengths,
-                                hold: holdRanges, loop: loop.flatMap { $0.isEmpty ? nil : $0 })
+                                leads: cueVoice.leads, hold: holdRanges, loop: loop.flatMap { $0.isEmpty ? nil : $0 })
         engine.setCues(c)
+    }
+
+    /// Fits the spoken words to the click's tempo (the faster parts of it), so every count is
+    /// heard on its beat and ends before the next. When the fitted words change, the cues are
+    /// placed again with their new timings.
+    func fitCueVoice(to sched: ClickSchedule) {
+        guard cues.enabled, let beat = CueFitting.typicalBeat(sched.beatTimes) else { return }
+        cueVoice.fit(bpm: 60 / beat) { [weak self] bank in self?.cueBankReady(bank) }
     }
 
     /// Spoken cues for the live song (stream time): from the click's beats and bar lines and the
     /// saved sections.
     func rebuildLiveCues(schedule sched: ClickSchedule, bars: [Double]) {
+        fitCueVoice(to: sched)
+        // the count-in's spoken count
+        let counted = CueBuilder.countIn(liveCountInBeats, settings: cues, leads: cueVoice.leads)
         guard cues.enabled, let s = structure, live?.fromSongStart == true, let st = liveStatus.songStart, !bars.isEmpty else {
-            engine.setLiveCues(.empty); return
+            engine.setLiveCues(counted); return
         }
         let off = metronome.offsetMs / 1000
         var g = BeatGrid()
         var bi = 0
         var pos = -1
         let N = max(1, metronome.beatsPerBar)
-        for (t, l) in zip(sched.times, sched.levels) where l <= 1 {
+        // the song's beats (the count-in's clicks come before them)
+        let songFrom = (liveCountInBeats.times.last ?? -.infinity) + off + 0.05
+        for (t, l) in zip(sched.times, sched.levels) where l <= 1 && t > songFrom {
             let raw = t - off
             while bi < bars.count && bars[bi] < raw - 0.02 { bi += 1 }
             if bi < bars.count && abs(bars[bi] - raw) < 0.02 { pos = 0 } else if pos >= 0 { pos = (pos + 1) % N }
@@ -297,6 +322,8 @@ extension AppModel {
         let secs = s.sections.map { SongSection(start: toStream($0.start), kind: $0.kind, label: $0.label) }
         let tempo = s.tempo.map { var x = $0; x.start = toStream(x.start); x.barLine = toStream(x.barLine); return x }
         let hold = holdRanges.map { toStream($0.lowerBound)..<toStream($0.upperBound) }
-        engine.setLiveCues(CueBuilder.cues(grid: g, sections: secs, tempo: tempo, settings: cues, lengths: cueVoice.lengths, hold: hold))
+        let c = CueBuilder.cues(grid: g, sections: secs, tempo: tempo, settings: cues, lengths: cueVoice.lengths,
+                                leads: cueVoice.leads, hold: hold)
+        engine.setLiveCues(LiveCountIn.merged(counted, c))
     }
 }

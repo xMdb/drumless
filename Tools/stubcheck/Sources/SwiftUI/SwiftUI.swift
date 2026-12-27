@@ -49,8 +49,9 @@ public struct _Opt<A: View>: View { public var body: Never { fatalError() } }
 }
 
 // MARK: values
-public struct Color: View, ShapeStyle, Equatable {
+public struct Color: View, ShapeStyle, Equatable, Sendable {
     public init(red: Double, green: Double, blue: Double, opacity: Double = 1) {}
+    public init(_ space: RGBColorSpace, red: Double, green: Double, blue: Double, opacity: Double = 1) {}
     public init(white: Double, opacity: Double = 1) {}
     public static let white = Color(white: 1), black = Color(white: 0), green = Color(white: 0), yellow = Color(white: 0), red = Color(white: 0), gray = Color(white: 0), secondary = Color(white: 0), orange = Color(white: 0)
     public func opacity(_ o: Double) -> Color { self }
@@ -62,7 +63,7 @@ extension ShapeStyle where Self == HierarchicalShapeStyle { public static var se
 extension ShapeStyle where Self == Color { public static var green: Color { .white }; public static var red: Color { .white }; public static var yellow: Color { .white }; public static var white: Color { .white } }
 public struct UnitPoint { public static let leading = UnitPoint(), trailing = UnitPoint(), topLeading = UnitPoint(), bottomTrailing = UnitPoint() }
 public struct LinearGradient: ShapeStyle, View { public init(colors: [Color], startPoint: UnitPoint, endPoint: UnitPoint) {}; public var body: Never { fatalError() } }
-public struct Font {
+public struct Font: Sendable {
     public enum Weight { case regular, medium, semibold, bold, heavy }
     public enum Design { case `default`, rounded, monospaced }
     public static func system(size: CGFloat, weight: Weight = .regular, design: Design = .default) -> Font { Font() }
@@ -80,7 +81,22 @@ public enum ControlSize { case small, regular, large }
 public enum TextCase { case uppercase, lowercase }
 public enum TextAlignment { case leading, center, trailing }
 public struct Edge { public struct Set: OptionSet { public let rawValue: Int; public init(rawValue: Int) { self.rawValue = rawValue }; public static let all = Set(rawValue: 15), horizontal = Set(rawValue: 3), vertical = Set(rawValue: 12), top = Set(rawValue: 4), bottom = Set(rawValue: 8), leading = Set(rawValue: 1), trailing = Set(rawValue: 2) } }
-public struct Animation { public static func easeOut(duration: Double) -> Animation { Animation() } }
+public struct Animation: Sendable {
+    public static func easeOut(duration: Double) -> Animation { Animation() }
+    public static func timingCurve(_ a: Double, _ b: Double, _ c: Double, _ d: Double, duration: Double = 0.35) -> Animation { Animation() }
+}
+public enum AccessibilityChildBehavior { case combine, ignore, contain }
+public enum RGBColorSpace { case sRGB, displayP3 }
+public protocol ButtonStyle {
+    associatedtype Body: View
+    typealias Configuration = ButtonStyleConfiguration
+    @ViewBuilder @MainActor func makeBody(configuration: Configuration) -> Body
+}
+public struct ButtonStyleConfiguration {
+    public struct Label: View { public var body: Never { fatalError() } }
+    public let label = Label()
+    public let isPressed = false
+}
 public struct KeyEquivalent: ExpressibleByExtendedGraphemeClusterLiteral { public init(extendedGraphemeClusterLiteral: Character) {}; public static let space = KeyEquivalent(extendedGraphemeClusterLiteral: " ") }
 public struct EventModifiers: OptionSet { public let rawValue: Int; public init(rawValue: Int) { self.rawValue = rawValue }; public static let command = EventModifiers(rawValue: 1), shift = EventModifiers(rawValue: 2), option = EventModifiers(rawValue: 4) }
 public enum ButtonRole { case cancel, destructive }
@@ -191,8 +207,18 @@ extension View {
     public func foregroundStyle<S: ShapeStyle>(_ s: S) -> some View { self }
     public func lineLimit(_ n: Int?) -> some View { self }
     public func help(_ t: LocalizedStringKey) -> some View { self }
+    public func id<ID: Hashable>(_ id: ID) -> some View { self }
     public func help<S: StringProtocol>(_ t: S) -> some View { self }
     public func buttonStyle(_ s: ButtonStyleToken) -> some View { self }
+    public func buttonStyle<S: ButtonStyle>(_ s: S) -> some View { self }
+    public func tracking(_ t: CGFloat) -> some View { self }
+    public func lineSpacing(_ t: CGFloat) -> some View { self }
+    public func layoutPriority(_ p: Double) -> some View { self }
+    public func gridCellColumns(_ n: Int) -> some View { self }
+    public func accessibilityLabel(_ t: LocalizedStringKey) -> some View { self }
+    public func accessibilityLabel<S: StringProtocol>(_ t: S) -> some View { self }
+    public func accessibilityHidden(_ h: Bool) -> some View { self }
+    public func accessibilityElement(children: AccessibilityChildBehavior = .ignore) -> some View { self }
     public func controlSize(_ c: ControlSize) -> some View { self }
     public func toggleStyle(_ s: ToggleStyleToken) -> some View { self }
     public func pickerStyle(_ s: PickerStyleToken) -> some View { self }
@@ -299,13 +325,16 @@ extension List where Sel == Never {
 }
 
 // MARK: additions for the song map, practice and settings views
+// State is a macro in the macOS 27 SDK, and its plugin ships only with full Xcode: with the
+// Command Line Tools the app wouldn't build. Use @StateObject with LocalState instead.
+@available(*, unavailable, message: "State needs a macro plugin the Command Line Tools lack; use @StateObject with LocalState")
 @propertyWrapper public struct State<Value> {
     public init(wrappedValue: Value) {}
     public var wrappedValue: Value { get { fatalError() } nonmutating set {} }
     public var projectedValue: Binding<Value> { fatalError() }
 }
 public struct DismissAction { public func callAsFunction() {} }
-public struct EnvironmentValues { public var dismiss: DismissAction { DismissAction() }; public var openWindow: OpenWindowAction { OpenWindowAction() } }
+public struct EnvironmentValues { public var dismiss: DismissAction { DismissAction() }; public var openWindow: OpenWindowAction { OpenWindowAction() }; public var isEnabled: Bool { true } }
 public struct OpenWindowAction { public func callAsFunction(id: String) {} }
 @propertyWrapper public struct Environment<Value> {
     public init(_ kp: KeyPath<EnvironmentValues, Value>) {}

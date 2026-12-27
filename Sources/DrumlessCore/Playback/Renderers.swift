@@ -49,6 +49,11 @@ public final class RenderShared: @unchecked Sendable {
     public let liveEndFrame = AtomicInt64(-1)
     /// Audio buffered before live playback starts (and after a dropout), in frames.
     public let liveSafetyFrames = AtomicInt64(Int64(0.2 * Spec.sampleRate))
+    /// Live count-in: while 1, a new stream doesn't start (the count-in isn't decided yet).
+    public let liveHold = AtomicInt64(0)
+    /// Live count-in: frames played before the stream's first sample. During them the stream's
+    /// time runs from minus this to 0, so clicks and cues at negative stream times play first.
+    public let livePrerollFrames = AtomicInt64(0)
     /// The music path's clock, for the separate click output.
     public let timeline = RenderTimeline()
 
@@ -334,6 +339,8 @@ public final class LiveRenderer {
     private var voices = VoicePool()
     private var waiting = true
     private var countdown = 0
+    private var prerollLeft = 0      // count-in frames still to play before the stream
+    private var prerollTaken = false // this stream's count-in has started (it plays once)
     private var sounding = false     // the last buffer played audio (fade it out when that stops)
     private var fadeInLeft = 0
     private var epoch: Int64 = 0
@@ -383,7 +390,10 @@ public final class LiveRenderer {
         var replaced: SPSCRing? = nil
         _ = shared.tryRead { s in
             if s.version != self.version {
-                if self.ring !== s.liveRing { replaced = self.ring; self.ring = s.liveRing; self.waiting = true; self.countdown = 0 }
+                if self.ring !== s.liveRing {
+                    replaced = self.ring; self.ring = s.liveRing; self.waiting = true; self.countdown = 0
+                    self.prerollTaken = false; self.prerollLeft = 0
+                }
                 if self.schedule !== s.liveSchedule || self.cues !== s.liveCues { self.schedule = s.liveSchedule; self.cues = s.liveCues; newSchedule = true }
                 self.bank = s.clickBank; self.cueBank = s.cueBank
                 self.version = s.version
@@ -397,12 +407,12 @@ public final class LiveRenderer {
             return !fadeOut(old, l: l, r: r, frames: frames)
         }
         let sq = shared.liveSeq.load()
-        if sq != seq { seq = sq; waiting = true; countdown = 0; voices.clear(); newSchedule = true; epoch &+= 1 }
+        if sq != seq { seq = sq; waiting = true; countdown = 0; voices.clear(); newSchedule = true; epoch &+= 1; prerollTaken = false; prerollLeft = 0 }
         guard let ring = ring else { return true }
         var streamPos = ring.totalRead
         if newSchedule {
-            cursor = schedule.firstIndex(atOrAfter: Double(streamPos) / sr)
-            cueCursor = cues.firstIndex(atOrAfter: Double(streamPos) / sr)
+            cursor = schedule.firstIndex(atOrAfter: Double(streamPos - prerollLeft) / sr)
+            cueCursor = cues.firstIndex(atOrAfter: Double(streamPos - prerollLeft) / sr)
         }
         let avail = ring.availableToRead
         shared.liveBuffered.store(Int64(avail))
@@ -420,7 +430,9 @@ public final class LiveRenderer {
         let remaining = endFrame >= 0 ? max(0, endFrame - streamPos) : Int.max
         if remaining == 0 { sounding = false; return idle() }
         let tailReady = endFrame >= 0 && avail >= remaining
-        if waiting {
+        if waiting && prerollLeft == 0 {
+            // the count-in isn't decided yet: the stream waits
+            if shared.liveHold.load() != 0 && streamPos == 0 { return idle() }
             let safety = max(1024, Int(shared.liveSafetyFrames.load()))
             if avail > 0 && countdown == 0 { countdown = safety }
             if countdown > 0 && !tailReady {
@@ -429,11 +441,51 @@ public final class LiveRenderer {
             }
             if avail < min(safety, frames) && !tailReady { countdown = 0; return idle() }
             waiting = false
+            if !prerollTaken {
+                prerollTaken = true
+                if streamPos == 0 {
+                    prerollLeft = max(0, Int(shared.livePrerollFrames.load()))
+                    if prerollLeft > 0 {
+                        cursor = schedule.firstIndex(atOrAfter: Double(-prerollLeft) / sr)
+                        cueCursor = cues.firstIndex(atOrAfter: Double(-prerollLeft) / sr)
+                    }
+                }
+            }
+        }
+        // the count-in: clicks and spoken counts at negative stream times, before the stream
+        var off = 0
+        if prerollLeft > 0 {
+            let n = min(frames, prerollLeft, LiveRenderer.maxFrames)
+            let from = Double(-prerollLeft) / sr, to = Double(-prerollLeft + n) / sr
+            shared.timeline.publish(hostSeconds: hostSeconds, songSeconds: from, rate: 1, regularFrom: -.infinity,
+                                    playing: true, live: true, epoch: epoch)
+            if !separate, let bank = bank {
+                if shared.clickOn.load() != 0 {
+                    fireEvents(schedule, &cursor, from: from, to: to, notBefore: -.infinity, base: 0, framesPerSecond: sr, bank: bank,
+                               gain: Float(shared.clickGain.load()), voices: &voices)
+                }
+                if shared.cuesOn.load() != 0 {
+                    fireEvents(cues, &cueCursor, from: from, to: to, notBefore: -.infinity, base: 0, framesPerSecond: sr, bank: cueBank,
+                               gain: Float(shared.cueGain.load()), voices: &voices)
+                }
+            }
+            skipEvents(schedule, &cursor, before: to); skipEvents(cues, &cueCursor, before: to)
+            prerollLeft -= n
+            off = n
+            if off >= frames || prerollLeft > 0 {
+                if !separate { voices.render(into: l, r, frames: off) }
+                return false
+            }
+            // the stream starts in this buffer, right after the count-in
+            if avail == 0 { if !separate { voices.render(into: l, r, frames: off) }; waiting = true; return false }
         }
         if !sounding { fadeInLeft = Declick.fadeIn }   // resuming after silence (start, pause, dropout)
-        shared.timeline.publish(hostSeconds: hostSeconds, songSeconds: Double(streamPos) / sr, rate: 1, regularFrom: -.infinity,
-                                playing: true, live: true, epoch: epoch)
-        let want = min(frames, LiveRenderer.maxFrames, remaining)
+        if off == 0 {
+            shared.timeline.publish(hostSeconds: hostSeconds, songSeconds: Double(streamPos) / sr, rate: 1, regularFrom: -.infinity,
+                                    playing: true, live: true, epoch: epoch)
+        }
+        let L = l + off, R = r.map { $0 + off }
+        let want = min(frames - off, LiveRenderer.maxFrames, remaining)
         let got = ring.read(scratch[0], scratch[1], scratch[2], scratch[3], count: want)
         let mg = Float(shared.musicGain.load()), dg = Float(shared.drumGain.load())
         let a = scratch[0], b = scratch[1], c = scratch[2], d = scratch[3]
@@ -442,24 +494,24 @@ public final class LiveRenderer {
             var g: Float = 1
             if fadeInLeft > 0 { g = 1 - Float(fadeInLeft) / Float(Declick.fadeIn); fadeInLeft -= 1 }
             if tail > 0 && i >= got - tail { g *= Float(got - i) / Float(tail) }
-            l[i] = (a[i] * mg + c[i] * dg) * g
-            r?[i] = (b[i] * mg + d[i] * dg) * g
+            L[i] = (a[i] * mg + c[i] * dg) * g
+            R?[i] = (b[i] * mg + d[i] * dg) * g
         }
         if got < want { shared.underruns.add(1); waiting = true; countdown = 0 }
         sounding = got > 0 && tail == 0 && !(got < want && remaining > got)
         let from = Double(streamPos) / sr, to = Double(streamPos + got) / sr
         if !separate, let bank = bank {
             if shared.clickOn.load() != 0 {
-                fireEvents(schedule, &cursor, from: from, to: to, notBefore: -.infinity, base: 0, framesPerSecond: sr, bank: bank,
+                fireEvents(schedule, &cursor, from: from, to: to, notBefore: -.infinity, base: off, framesPerSecond: sr, bank: bank,
                            gain: Float(shared.clickGain.load()), voices: &voices)
             }
             if shared.cuesOn.load() != 0 {
-                fireEvents(cues, &cueCursor, from: from, to: to, notBefore: -.infinity, base: 0, framesPerSecond: sr, bank: cueBank,
+                fireEvents(cues, &cueCursor, from: from, to: to, notBefore: -.infinity, base: off, framesPerSecond: sr, bank: cueBank,
                            gain: Float(shared.cueGain.load()), voices: &voices)
             }
         }
         skipEvents(schedule, &cursor, before: to); skipEvents(cues, &cueCursor, before: to)
-        if !separate { voices.render(into: l, r, frames: got) }
+        if !separate { voices.render(into: l, r, frames: off + got) }
         streamPos += got
         shared.livePosition.store(Int64(streamPos))
         return false

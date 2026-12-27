@@ -70,4 +70,22 @@ public enum CueWord: Int, CaseIterable, Sendable {
 
     /// The count word for beat `n` (1-based) of a bar.
     public static func count(_ n: Int) -> CueWord? { n >= 1 && n <= 12 ? CueWord(rawValue: n - 1) : nil }
+
+    /// The word a recording's file name stands for: "3.wav", "three.aif", "03 Three.m4a",
+    /// "Pre-chorus.wav", "pre_chorus.wav", "tempo change.wav" and so on (case and separators
+    /// don't matter, a leading track number is ignored when a word follows it).
+    public static func match(fileName: String) -> CueWord? {
+        var base = (fileName as NSString).deletingPathExtension.lowercased()
+        base = String(base.map { $0.isLetter || $0.isNumber ? $0 : " " })
+        var parts = base.split(separator: " ").map(String.init)
+        guard !parts.isEmpty else { return nil }
+        if parts.count > 1, Int(parts[0]) != nil { parts.removeFirst() }   // "03 three"
+        let key = parts.joined()
+        if let n = Int(key) { return count(n) }
+        let aliases: [String: CueWord] = ["prechorus": .preChorus, "pre": .preChorus, "nextpart": .part, "part": .part,
+                                          "tempochange": .tempoChange, "tempo": .tempoChange, "change": .tempoChange,
+                                          "inst": .instrumental, "break": .breakdown, "end": .ending]
+        if let w = aliases[key] { return w }
+        return allCases.first { $0.text.lowercased().filter { $0.isLetter } == key }
+    }
 }

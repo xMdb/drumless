@@ -120,6 +120,8 @@ extension AppModel {
             self?.rebuildLiveCues(schedule: sched, bars: bars)
         }
         s.onSongFeatures = { [weak self] f in self?.liveSongFeatures(f) }
+        s.onCountIn = { [weak self] ci in self?.liveCountInBeats = ci }
+        s.countInWanted = countIn
         s.fromSongStart = fromSongStart
         s.setStrength(liveStrength)
         live = s
@@ -246,10 +248,30 @@ extension AppModel {
         return OriginalTempo(bpm: c.bpm, sources: names.joined(separator: " + "))
     }
 
+    /// For a song map with several tempos: the parts the databases' tempo belongs to (within 4 %,
+    /// allowing half and double time), or the closest part if none is that near.
+    var originalTempoParts: [Int]? {
+        guard mode == .offline, let o = originalTempo, let s = structure, s.tempo.count > 1 else { return nil }
+        let p = s.parts(nearBPM: o.bpm)
+        return p.isEmpty ? nil : p
+    }
+
     /// Go back to the databases' tempo: it becomes this song's own tempo (used first from now on),
     /// a saved grid at another tempo is dropped, and the click switches to it now.
     func useOriginalTempo() {
         guard let o = originalTempo, let key = currentTempoKey else { return }
+        if let parts = originalTempoParts {
+            // a song with several tempos: the databases' one tempo is the tempo of the parts near
+            // it (a database gives one tempo per song); the other parts keep theirs
+            editStructure(tempo: true) { s in for i in parts where s.tempo.indices.contains(i) { s.tempo[i].bpm = o.bpm } }
+            if let c = tempoCache.get(key), abs(c.bpm / o.bpm - 1) > 0.01 {
+                tempoCache.remove(key)
+                lastSavedTempo = nil
+                savedTempoCount = tempoCache.count
+            }
+            structureNote = parts.count == 1 ? "Part \(parts[0] + 1) now plays at \(String(format: "%.1f", o.bpm)) BPM" : "\(parts.count) parts now play at \(String(format: "%.1f", o.bpm)) BPM"
+            return
+        }
         songTempos.setOverride(key, o.bpm)
         songTempoOverride = o.bpm
         songTempoCount = songTempos.overrideCount
@@ -296,7 +318,6 @@ extension AppModel {
         guard mode == .live else { return }
         if st != liveStatus { liveStatus = st }
         noteLiveLevel(st.inputLevel)
-        if structure == nil { noteLiveTempo(st) }
         saveVerifiedTempo(st)
         let p = max(0, liveOffset + st.playedSeconds)
         position = duration > 0 ? min(p, duration) : p
