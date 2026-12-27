@@ -9,7 +9,7 @@ enum AudioLoadError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .protectedContent:
-            return "This song is protected by Apple Music DRM, so its file can't be read. Drumless will use Live mode instead."
+            return "Apple Music DRM protects this song, so Drumless can't read its file. It uses live mode instead."
         case .unreadable(let m): return "Couldn't read the audio file: \(m)"
         case .empty: return "The audio file is empty."
         }

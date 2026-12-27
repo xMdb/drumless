@@ -19,7 +19,7 @@ struct WelcomeView: View {
             }
             VStack(spacing: 8) {
                 Text("Drumless").font(.system(size: 34, weight: .bold))
-                Text("Pick a song — the drums disappear, and a metronome locks to the song's beat.")
+                Text("Pick a song. Drumless removes the drums and locks a click to the song's beat.")
                     .font(.title3).foregroundStyle(.secondary)
             }
             HStack(spacing: 14) {
@@ -36,11 +36,11 @@ struct WelcomeView: View {
             }
             HStack(alignment: .top, spacing: 18) {
                 InfoTile(icon: "waveform", color: Theme.music, title: "Songs on your Mac",
-                    text: "Downloaded purchases, imports, MP3/AAC/WAV/FLAC files: separated in seconds, cached for instant replays, with speed control, looping and WAV export.")
+                    text: "Downloaded purchases, imports and MP3, AAC, WAV or FLAC files. Drumless separates a song in seconds and saves the result, so replays open at once. You get speed control, looping and WAV export.")
                 InfoTile(icon: "dot.radiowaves.left.and.right", color: Theme.accent, title: "Apple Music streaming",
-                    text: "Protected songs are processed live as Music plays them: Drumless mutes Music and plays the drumless version (about 5 s behind).")
+                    text: "Drumless removes the drums live while Music plays a protected song. It mutes Music and plays the drumless version about a second behind.")
                 InfoTile(icon: "metronome", color: .green, title: "Song-locked click",
-                    text: "The tempo is detected and locked within a few bars, so the click stays rock steady. Use ½× / 2×, Tap, or “Beat 1 here” to adjust. Space plays/pauses.")
+                    text: "Drumless finds the tempo within a few bars and locks the click to it. Adjust it with ½×, 2×, Tap or \"Beat 1 here\". Space plays and pauses.")
             }
             .frame(maxWidth: 900)
             ModelStatusLine()

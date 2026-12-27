@@ -42,7 +42,7 @@ struct SidebarView: View {
                     } label: { Label("Open File…", systemImage: "doc") }
                 } else {
                     Button { model.folders.chooseFolder() } label: { Label("Add Folder…", systemImage: "folder.badge.plus") }
-                        .help("Add a folder of audio files: on this Mac, an external drive or a network (SMB) share")
+                        .help("Add a folder of audio files from this Mac, an external drive or a network (SMB) share")
                 }
                 Spacer()
                 if model.sidebarTab == 0 { LibraryStatusLabel() } else { FolderStatusLabel(folders: model.folders) }
@@ -56,8 +56,8 @@ struct SidebarView: View {
 struct NowPlayingCard: View {
     @EnvironmentObject var model: AppModel
     private var subtitle: String {
-        guard let np = model.nowPlaying else { return "Any Apple Music song — play it in Music first" }
-        return np.artist.isEmpty ? np.title : np.title + " — " + np.artist
+        guard let np = model.nowPlaying else { return "Any Apple Music song. Play it in Music first." }
+        return np.artist.isEmpty ? np.title : np.title + " · " + np.artist
     }
     var body: some View {
         Button { model.useNowPlaying() } label: {
@@ -155,10 +155,10 @@ struct LibraryStatusLabel: View {
 @MainActor
 struct TrackRow: View {
     let track: LibraryTrack
-    private var detail: String { [track.artist, track.album].filter { !$0.isEmpty }.joined(separator: " — ") }
+    private var detail: String { [track.artist, track.album].filter { !$0.isEmpty }.joined(separator: " · ") }
     private var tip: String {
-        track.isLocalPlayable ? "Local file: instant replays, speed control, loop & export"
-                              : "Apple Music: drums removed live while it plays"
+        track.isLocalPlayable ? "Local file, with instant replays, speed control, looping and export"
+                              : "Apple Music song. Drumless removes the drums live while it plays."
     }
     var body: some View {
         HStack(spacing: 8) {
@@ -189,7 +189,7 @@ struct FolderBrowser: View {
         if folders.roots.isEmpty {
             VStack(spacing: 12) {
                 Image(systemName: "folder.badge.plus").font(.system(size: 30)).foregroundStyle(.secondary)
-                Text("Add a folder of songs (FLAC, MP3, AAC, WAV, AIFF…). A network share works too: connect to it in Finder (⌘K), then add its folder.")
+                Text("Add a folder of songs (FLAC, MP3, AAC, WAV, AIFF…). To use a network share, connect to it in Finder (⌘K), then add the folder.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary).font(.callout)
                 Button("Add Folder…") { folders.chooseFolder() }
             }
@@ -210,6 +210,11 @@ struct FolderBrowser: View {
                                 FolderFileRow(file: f, root: root.id, showDir: false)
                             } else {
                                 Label(node.name, systemImage: "folder").lineLimit(1).font(.system(size: 12.5))
+                                    .contextMenu {
+                                        Button("Prepare all songs in \(node.name)") {
+                                            model.prepareFolder(root.id, subfolder: String(node.id.dropFirst(root.id.count + 1)))
+                                        }
+                                    }
                             }
                         }
                     } header: {
@@ -224,6 +229,7 @@ struct FolderBrowser: View {
 
 @MainActor
 struct FolderRootHeader: View {
+    @EnvironmentObject var model: AppModel
     let root: FolderRoot
     @ObservedObject var folders: FolderLibrary
     var body: some View {
@@ -238,6 +244,9 @@ struct FolderRootHeader: View {
                 Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.orange).help(e)
             }
             Menu {
+                Button("Prepare all songs") { model.prepareFolder(root.id) }
+                    .help("Make every song in this folder drumless now, so each one opens at once. You can leave it running overnight.")
+                    .disabled(model.batch.map { !$0.finished } ?? false)
                 Button("Rescan") { folders.rescan(root.id) }
                 Button("Show in Finder") { folders.reveal(root.id) }
                 Divider()
@@ -263,7 +272,7 @@ struct FolderFileRow: View {
             Image(systemName: ready ? "checkmark.circle.fill" : "music.note")
                 .foregroundStyle(ready ? Theme.music : Color.secondary)
                 .frame(width: 14)
-                .help(ready ? "Drumless version saved: opens instantly" : "Opens in a few seconds (drums are removed once, then saved)")
+                .help(ready ? "The drumless version is saved, so the song opens at once" : "Opens in a few seconds. Drumless removes the drums once and saves the result.")
             VStack(alignment: .leading, spacing: 1) {
                 Text(file.title).lineLimit(1).font(.system(size: 12.5))
                 if showDir && !file.dir.isEmpty { Text(file.dir).lineLimit(1).font(.system(size: 10.5)).foregroundStyle(.secondary) }
@@ -282,7 +291,20 @@ struct FolderStatusLabel: View {
     @ObservedObject var folders: FolderLibrary
     var body: some View {
         Group {
-            if let p = model.prefetching {
+            if let b = model.batch, !b.finished {
+                HStack(spacing: 4) {
+                    Text(b.waiting ? "Preparing \(b.folderName): waiting for your song" : "Preparing \(b.folderName): \(b.done) of \(b.total)")
+                        .lineLimit(1)
+                        .help(b.current.map { "Now: \($0)" } ?? "")
+                    Button { model.pauseBatch(!b.paused) } label: { Image(systemName: b.paused ? "play.fill" : "pause.fill") }
+                        .buttonStyle(.plain).help(b.paused ? "Continue" : "Pause")
+                    Button { model.stopBatch() } label: { Image(systemName: "stop.fill") }.buttonStyle(.plain).help("Stop")
+                }
+            } else if let b = model.batch, b.finished, b.total > 0 {
+                Text("Prepared \(b.done - b.failed.count) of \(b.total)" + (b.failed.isEmpty ? "" : ", \(b.failed.count) couldn't be read"))
+                    .lineLimit(1)
+                    .help(b.failed.joined(separator: "\n"))
+            } else if let p = model.prefetching {
                 Text("Preparing next: \(p)").lineLimit(1)
             } else {
                 Text("\(folders.roots.reduce(0) { $0 + $1.files.count }) songs")

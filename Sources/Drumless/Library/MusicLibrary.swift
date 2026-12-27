@@ -130,7 +130,7 @@ enum MusicLibraryLoader {
         return out
     }
 
-    /// Artwork for a library track (best effort, may be slow — call off the main thread).
+    /// Artwork for a library track (best effort and possibly slow, so call it off the main thread).
     static func artwork(for track: LibraryTrack) -> NSImage? {
         itemsLock.lock()
         let item = itemsByID[track.id]

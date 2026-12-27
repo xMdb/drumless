@@ -863,8 +863,13 @@ if let input = readFloats(dir + "/input.f32"),
     // tracker. Plain autocorrelation (above) reads 2/3 of it; the metrical estimator gets it right.
     check(abs(a.bpm - 130.4) < 0.8, "end-to-end tempo \(String(format: "%.2f", a.bpm)) BPM = reference 130.4 (old estimator: \(String(format: "%.2f", 60 / g.period)))")
 } else {
-    print("(Python reference fixtures not present in \(dir); skipped bit-exact comparison — run Tools/make_fixtures.py to generate them)")
+    print("(Python reference fixtures not present in \(dir); skipped bit-exact comparison; run Tools/make_fixtures.py to generate them)")
 }
+
+runPlaybackTests()
+runFeatureTests()
+if ProcessInfo.processInfo.environment["DL_QUICK"] == nil { runStructureTests() }
+runLiveMapTests()
 
 print(failures == 0 ? "\nALL TESTS PASSED" : "\n\(failures) FAILURE(S)")
 exit(failures == 0 ? 0 : 1)

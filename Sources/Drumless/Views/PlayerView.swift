@@ -18,12 +18,18 @@ struct PlayerView: View {
                 InfoBanner(text: info) { model.infoMessage = nil }
             }
             if model.mode == .live {
-                LiveStripView()
-                    .frame(height: 120)
+                VStack(spacing: 6) {
+                    SectionLane().frame(height: 18)
+                    LiveOverview().frame(height: 64)
+                    LiveStripView().frame(height: 84)
+                }
             } else {
-                WaveformView()
-                    .frame(height: 150)
+                VStack(spacing: 6) {
+                    SectionLane().frame(height: 18)
+                    WaveformView().frame(height: 140)
+                }
             }
+            SongMapBar()
             TransportView()
             HStack(alignment: .top, spacing: 12) {
                 MixPanel().frame(minWidth: 230, maxWidth: 300)
@@ -116,7 +122,7 @@ struct BigTempoView: View {
                 Text(tempoCaption)
                     .font(.caption).foregroundStyle(.secondary)
             } else {
-                Text("— —").font(.system(size: 44, weight: .heavy, design: .rounded)).foregroundStyle(.secondary)
+                Text("--").font(.system(size: 44, weight: .heavy, design: .rounded)).foregroundStyle(.secondary)
                 Text(emptyCaption).font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -244,7 +250,7 @@ struct MetronomePanel: View {
                     .menuStyle(.button)
                     .buttonStyle(.borderless)
                     .fixedSize()
-                    .help("Remember a tempo for this song: it's used first every time you play it")
+                    .help("Save a tempo for this song. Drumless uses it first on every play.")
                 Spacer()
             }
             Picker("", selection: $model.metronome.mode) {
@@ -253,7 +259,7 @@ struct MetronomePanel: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .help("Follow: the click locks to the song's tempo and stays on its beat, gently following a band that drifts. Steady: a perfectly even grid at the tempo shown.")
+            .help("Follow locks the click to the song's tempo and beat, and follows a band that drifts. Steady plays an even grid at the tempo shown.")
             HStack(spacing: 10) {
                 Picker("Beats/bar", selection: $model.metronome.beatsPerBar) {
                     ForEach(1...12, id: \.self) { Text("\($0)").tag($0) }
@@ -284,7 +290,7 @@ struct MetronomePanel: View {
                     Spacer(minLength: 0)
                 }
                 .controlSize(.small)
-                .help("Any audio file: a one-shot from your DAW or sample library. The first 2 seconds are used.")
+                .help("Any audio file, such as a one-shot from your DAW or sample library. Drumless uses its first 2 seconds.")
             }
             HStack(spacing: 8) {
                 Toggle("Accent beat 1", isOn: $model.metronome.accentDownbeat).toggleStyle(.checkbox)
@@ -309,8 +315,8 @@ struct MetronomePanel: View {
 struct PracticePanel: View {
     @EnvironmentObject var model: AppModel
     private var speedLabel: String { "\(Int((model.speed * 100).rounded())) %" }
-    private var loopALabel: String { "A " + (model.loopA.map(formatTime) ?? "–") }
-    private var loopBLabel: String { "B " + (model.loopB.map(formatTime) ?? "–") }
+    private var loopALabel: String { "A " + (model.loopA.map(formatTime) ?? "-") }
+    private var loopBLabel: String { "B " + (model.loopB.map(formatTime) ?? "-") }
     var body: some View {
         Panel(title: "Practice", systemImage: "figure.mind.and.body") {
             VStack(alignment: .leading, spacing: 4) {
@@ -366,7 +372,7 @@ struct LivePanel: View {
     }
     private var explanation: String {
         if model.liveFinished { return "Song finished. Press Play or Restart to hear it again." }
-        return "Music is muted while Drumless plays the drumless version about a second behind it."
+        return "Drumless mutes Music and plays the drumless version about a second behind it."
     }
     var body: some View {
         Panel(title: "Live mode", systemImage: "dot.radiowaves.left.and.right") {
@@ -377,8 +383,19 @@ struct LivePanel: View {
                 LevelMeter(level: model.liveFinished ? 0 : st.inputLevel)
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
                     StatRow(label: "Tempo", value: LivePanel.tempoText(st))
-                    if !model.tempoSourceLabel.isEmpty {
-                        StatRow(label: "Tempo from", value: model.tempoSourceLabel)
+                    StatRow(label: "Tempo from", value: model.tempoSourceLabel.isEmpty ? "listening to the song" : model.tempoSourceLabel)
+                    if let o = model.originalTempo {
+                        GridRow {
+                            Text("Original from").foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                Text(o.label)
+                                if model.songTempoOverride.map({ abs($0 - o.bpm) > 0.05 }) ?? true, model.tempoSourceLabel != o.sources {
+                                    Button("Use \(String(format: "%.1f", o.bpm))") { model.useOriginalTempo() }
+                                        .controlSize(.mini)
+                                        .help("Make the databases' tempo this song's tempo. The click switches to it now and on every play.")
+                                }
+                            }
+                        }
                     }
                     if st.accentsPending {
                         StatRow(label: "Beat 1", value: "finding it… (or press Beat 1 here)")
@@ -401,14 +418,14 @@ struct LivePanel: View {
                     ForEach(LiveStrength.allCases) { s in Text(s.label).tag(s.value) }
                 }
                 .pickerStyle(.segmented)
-                .help("How hard drums are pushed down. Stronger removes more drum bleed, at some cost to cymbal-heavy instruments.")
+                .help("How far Drumless turns the drums down. Stronger removes more drum bleed but can dull instruments that sound like cymbals.")
             }
             Spacer(minLength: 0)
             HStack {
                 Button("Restart song") { model.restart() }
                 Button("Stop") { model.stopAndDeselect() }
             }
-            Text("Tip: songs downloaded as files on your Mac get speed control, looping and export.")
+            Text("Songs downloaded as files on your Mac also get speed control, looping and export.")
                 .font(.caption).foregroundStyle(.secondary).lineLimit(3)
         }
     }

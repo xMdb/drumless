@@ -35,7 +35,20 @@ struct DrumlessApp: App {
                 Button("Tap Tempo  (T)") { model.tapTempo() }
                 Button("Click On/Off  (M)") { model.clickEnabled.toggle() }
                 Button("Drums On/Off  (D)") { model.drumVolume = model.drumVolume > 0.01 ? 0 : 1 }
+                Divider()
+                Button("Skip Intro") { model.skipIntro() }.keyboardShortcut("i", modifiers: [.command, .option])
+                    .disabled(model.structure?.introEnd == nil)
+                Button("Skip Outro") { model.skipOutro() }.keyboardShortcut("o", modifiers: [.command, .option])
+                    .disabled(model.structure?.outroStart == nil)
+                Button("Next Section") { model.nextSection() }.keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                Button("Previous Section") { model.previousSection() }.keyboardShortcut(.leftArrow, modifiers: [.command, .option])
             }
+            CommandGroup(after: .windowArrangement) { PracticeLogMenuButton() }
+        }
+        Window("Practice Log", id: "practice") {
+            PracticeView()
+                .environmentObject(model)
+                .preferredColorScheme(.dark)
         }
         Settings {
             SettingsView()
@@ -47,6 +60,9 @@ struct DrumlessApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationWillTerminate(_ notification: Notification) {
+        NotificationCenter.default.post(name: .drumlessWillQuit, object: nil)
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -63,4 +79,9 @@ enum OpenPanel {
         p.message = "Choose a song (MP3, AAC/M4A, WAV, AIFF, ALAC, FLAC…)"
         if p.runModal() == .OK, let u = p.url { done(u) }
     }
+}
+
+extension Notification.Name {
+    /// The app is quitting: unsaved practice time is written.
+    static let drumlessWillQuit = Notification.Name("drumlessWillQuit")
 }

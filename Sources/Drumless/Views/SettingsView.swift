@@ -1,26 +1,53 @@
+import DrumlessCore
 import SwiftUI
 
 @MainActor
 struct SettingsView: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        TabView {
+            PlaybackSettings().tabItem { Label("Playback", systemImage: "play.circle") }
+            ClickSettings().tabItem { Label("Click and cues", systemImage: "metronome") }
+            TempoSettings().tabItem { Label("Tempos", systemImage: "speedometer") }
+            MIDISettings(midi: model.midi).tabItem { Label("MIDI", systemImage: "pianokeys") }
+            AboutSettings().tabItem { Label("Privacy", systemImage: "lock") }
+        }
+        .frame(width: 600, height: 640)
+    }
+}
+
+private struct Caption: View {
+    let text: String
+    init(_ t: String) { text = t }
+    var body: some View { Text(text).font(.caption).foregroundStyle(.secondary) }
+}
+
+@MainActor
+private struct PlaybackSettings: View {
     @EnvironmentObject var model: AppModel
     @StateObject private var cacheSize = LocalState<Int64>(StemCache.totalSize())
 
     var body: some View {
         Form {
             Section("Playback") {
-                Toggle("Start playing as soon as the drumless track is ready", isOn: $model.autoPlay)
-                Toggle("Count-in before playback", isOn: $model.countIn)
+                Toggle("Play as soon as the drumless track is ready", isOn: $model.autoPlay)
+                Toggle("Count in before playback", isOn: $model.countIn)
                 Toggle("Snap loop points to beats", isOn: $model.snapLoopToBeats)
+            }
+            Section("Intro and outro") {
+                Toggle("Pause the click and tempo locking during the intro and outro", isOn: $model.holdIntroOutro)
+                Caption("The click comes in one bar before the band, and the tempo lock doesn't change during the outro. For files this works on the first play. For Apple Music, the first play waits for the drums, and Drumless saves where the intro and outro are for the next play. You can also type them yourself in the song map menu.")
             }
             Section("Drum separation") {
                 Picker("Run the model on", selection: $model.computeUnitsSetting) {
-                    Text("Neural Engine + GPU (fastest)").tag(0)
-                    Text("GPU + CPU").tag(1)
+                    Text("Neural Engine and GPU (fastest)").tag(0)
+                    Text("GPU and CPU").tag(1)
                     Text("CPU only").tag(2)
                 }
                 .onChange(of: model.computeUnitsSetting) { _, _ in model.reloadModel() }
                 HStack {
-                    Text("Model status")
+                    Text("Model")
                     Spacer()
                     Text(model.modelStateText).foregroundStyle(.secondary)
                 }
@@ -31,28 +58,86 @@ struct SettingsView: View {
                 }
             }
             Section("Apple Music (live mode)") {
+                Picker("Quality", selection: $model.liveQuality) {
+                    Text("Standard (lowest delay)").tag(LiveEngine.Quality.standard)
+                    Text("High (closer to the file result)").tag(LiveEngine.Quality.high)
+                }
+                Caption(model.liveLayoutText)
                 Picker("Listen to", selection: $model.liveCaptureAll) {
                     Text("The Music app only").tag(false)
                     Text("All Mac audio").tag(true)
                 }
-                Text("Drumless switches to “All Mac audio” by itself if it can't hear the Music app on its own. Other apps' sounds are muted while live mode plays.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Caption("If Drumless can't hear the Music app on its own, it switches to all Mac audio and mutes other apps while live mode plays.")
                 Picker("Drum removal", selection: $model.liveStrength) {
                     ForEach(LiveStrength.allCases) { s in Text(s.label).tag(s.value) }
                 }
             }
-            Section("Song tempos") {
+        }
+        .formStyle(.grouped)
+        .onAppear { cacheSize.value = StemCache.totalSize() }
+    }
+}
+
+@MainActor
+private struct ClickSettings: View {
+    @EnvironmentObject var model: AppModel
+    @StateObject private var devices = LocalState<[AudioOutputDevice]>([])
+
+    var body: some View {
+        Form {
+            Section("Where the click plays") {
+                Picker("Click and cues", selection: Binding(get: { model.clickOutputTarget }, set: { model.setClickOutput($0) })) {
+                    Text("With the music").tag(ClickOutput.Target?.none)
+                    ForEach(devices.value) { d in
+                        ForEach(Array(stride(from: 0, to: d.channels - 1, by: 2)), id: \.self) { c in
+                            Text("\(d.name), channels \(c + 1) and \(c + 2)").tag(ClickOutput.Target?.some(ClickOutput.Target(deviceUID: d.uid, firstChannel: c)))
+                        }
+                    }
+                }
+                Caption("Send the click to its own output, such as channels 3 and 4 of an audio interface for your in-ear mix, while the music plays on the main output. The two stay in time.")
+                Button("Refresh devices") { devices.value = AudioOutputDevice.all() }
+            }
+            Section("Spoken cues") {
+                Toggle("Speak counts and section names", isOn: $model.cues.enabled)
+                Group {
+                    Toggle("Count the count-in", isOn: $model.cues.countIn)
+                    Toggle("Name each section in the bar before it", isOn: $model.cues.sections)
+                    Toggle("Count the rest of that bar after the name", isOn: $model.cues.countAfterName)
+                    Picker("Say the name", selection: $model.cues.leadBars) {
+                        Text("1 bar before").tag(1)
+                        Text("2 bars before").tag(2)
+                    }
+                    Toggle("Say \"tempo change\" before a tempo change", isOn: $model.cues.tempoChanges)
+                    Picker("Voice", selection: $model.cues.voiceID) {
+                        Text("System default").tag(String?.none)
+                        ForEach(CueVoice.voices(), id: \.id) { v in Text(v.name).tag(String?.some(v.id)) }
+                    }
+                    HStack {
+                        Text("Cue volume")
+                        Slider(value: $model.cueVolume, in: 0...1)
+                    }
+                }
+                .disabled(!model.cues.enabled)
+                Caption(model.cueVoice.problem ?? "Like an Ableton guide track: \"Chorus, two, three, four\" in the bar before the chorus. Cues play wherever the click plays. Songs need a song map (sections) for section names.")
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { devices.value = AudioOutputDevice.all() }
+    }
+}
+
+@MainActor
+private struct TempoSettings: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Form {
+            Section("Online tempo databases") {
                 Toggle("Look up song tempos online", isOn: $model.lookUpTempos)
-                Text("For songs Drumless hasn't saved yet, it asks free databases for the BPM, so the click locks in a few beats. It sends only the title and artist (to ReccoBeats also the recording's ISRC). The click still follows the audio: it never uses a tempo the song doesn't match.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Toggle("Deezer (no account needed)", isOn: $model.tempoSources.deezer)
-                    .disabled(!model.lookUpTempos)
-                Toggle("ReccoBeats (no account needed)", isOn: $model.tempoSources.reccoBeats)
-                    .disabled(!model.lookUpTempos)
-                Toggle("GetSongBPM (free API key)", isOn: $model.tempoSources.getSongBPM)
-                    .disabled(!model.lookUpTempos)
+                Caption("For a song without a saved tempo, Drumless asks free databases for its BPM, so the click locks within a few beats. It sends the title and artist, and to ReccoBeats the recording's ISRC code. The click still follows the audio and ignores a tempo the song doesn't match.")
+                Toggle("Deezer (no account needed)", isOn: $model.tempoSources.deezer).disabled(!model.lookUpTempos)
+                Toggle("ReccoBeats (no account needed)", isOn: $model.tempoSources.reccoBeats).disabled(!model.lookUpTempos)
+                Toggle("GetSongBPM (free API key)", isOn: $model.tempoSources.getSongBPM).disabled(!model.lookUpTempos)
                 if model.tempoSources.getSongBPM {
                     SecureField("GetSongBPM API key", text: $model.getSongBPMKey)
                         .textFieldStyle(.roundedBorder)
@@ -64,19 +149,58 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 }
-                Text("When two databases agree, the click locks harder. You can also set Music's own BPM field (Get Info › BPM), or use “Save as this song's tempo” in the metronome menu: both are used first.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Text("Tempos confirmed by listening: \(model.savedTempoCount) · set by you: \(model.songTempoCount)")
-                    Spacer()
-                    Button("Forget all") { model.forgetSavedTempos() }
-                        .disabled(model.savedTempoCount == 0 && model.songTempoCount == 0)
-                }
-                Text("Once a song's tempo and beat 1 have been confirmed over 30 s, the click starts with its first beat, accented, next time.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Caption("When two databases agree, the click locks faster. Music's own BPM field (Get Info › BPM) and \"Save as this song's tempo\" in the metronome menu come first.")
             }
+            Section("Saved tempos and song maps") {
+                HStack {
+                    Text("Confirmed by listening: \(model.savedTempoCount) · set by you: \(model.songTempoCount) · song maps: \(model.structures.count)")
+                    Spacer()
+                    Button("Forget all") { model.forgetSavedTempos(); model.structures.removeAll() }
+                        .disabled(model.savedTempoCount == 0 && model.songTempoCount == 0 && model.structures.count == 0)
+                }
+                Caption("Once Drumless confirms a song's tempo and beat 1, the next play starts the click on beat 1, accented. Drumless saves beat 1 again whenever you move it.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+@MainActor
+private struct MIDISettings: View {
+    @ObservedObject var midi: MIDIInput
+
+    var body: some View {
+        Form {
+            Section("MIDI control") {
+                Toggle("Control Drumless with MIDI", isOn: $midi.enabled)
+                Caption(midi.sources.isEmpty ? "No MIDI devices connected." : "Listening to: " + midi.sources.joined(separator: ", "))
+                if let m = midi.lastMessage { Caption("Last message: \(m)") }
+            }
+            Section("Actions") {
+                ForEach(MIDIAction.allCases) { a in
+                    HStack {
+                        Text(a.name)
+                        Spacer()
+                        Text(midi.learning == a ? "Press a pedal, pad or key…" : (midi.bindings[a]?.label ?? "not set"))
+                            .foregroundStyle(.secondary).font(.callout)
+                        Button(midi.learning == a ? "Cancel" : "Learn") { midi.learn(midi.learning == a ? nil : a) }
+                        if midi.bindings[a] != nil { Button("Clear") { midi.clear(a) } }
+                    }
+                    .disabled(!midi.enabled)
+                }
+                Caption("Press Learn, then the pedal, pad or key you want. A controller (like a sustain pedal) triggers once per press.")
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+@MainActor
+private struct AboutSettings: View {
+    @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        Form {
             Section("Permissions") {
                 HStack {
                     Text("Music library access")
@@ -89,19 +213,15 @@ struct SettingsView: View {
                     Button("Open Settings") { model.openPrivacySettings("Privacy_Automation") }
                 }
                 HStack {
-                    Text("System audio recording (Live mode)")
+                    Text("System audio recording (live mode)")
                     Spacer()
                     Button("Open Settings") { model.openPrivacySettings("Privacy_ScreenCapture") }
                 }
             }
             Section("About") {
-                Text("Drumless removes drums with Deezer's Spleeter 4-stem model (MIT License), converted to run on-device with Core ML. Live mode never records or saves Apple Music audio — it is processed in memory and played back immediately.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                Caption("Drumless removes drums with Deezer's Spleeter 4-stem model (MIT License), converted to run on your Mac with Core ML. Live mode processes Apple Music audio in memory and plays it back at once. It never records or saves it. Song maps of Apple Music songs store a loudness outline and timings, not audio.")
             }
         }
         .formStyle(.grouped)
-        .frame(width: 580, height: 760)
-        .onAppear { cacheSize.value = StemCache.totalSize() }
     }
 }

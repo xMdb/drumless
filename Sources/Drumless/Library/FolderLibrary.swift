@@ -120,7 +120,7 @@ final class FolderLibrary: ObservableObject {
     func chooseFolder() {
         let p = NSOpenPanel()
         p.title = "Add a music folder"
-        p.message = "Pick a folder with your audio files: on this Mac, a drive or a network (SMB) share."
+        p.message = "Pick a folder of audio files on this Mac, a drive or a network (SMB) share."
         p.canChooseDirectories = true
         p.canChooseFiles = false
         p.allowsMultipleSelection = true
@@ -247,10 +247,7 @@ final class FolderLibrary: ObservableObject {
     }
 
     private func indexURL(_ id: String) -> URL? {
-        guard let base = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true) else { return nil }
-        let d = base.appendingPathComponent("Drumless/FolderIndex", isDirectory: true)
-        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
-        return d.appendingPathComponent(id + ".json")
+        AppPaths.support("FolderIndex").appendingPathComponent(id + ".json")
     }
 
 }

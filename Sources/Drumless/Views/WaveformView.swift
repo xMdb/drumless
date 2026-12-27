@@ -1,11 +1,13 @@
 import SwiftUI
 
 /// Song overview: drumless waveform (blue), removed drums (orange), beat / bar grid, loop and playhead.
-/// Click or drag to seek.
+/// Click to jump there. For files, drag across a stretch to loop it.
 @MainActor
 struct WaveformView: View {
     @EnvironmentObject var model: AppModel
     @StateObject private var hover = LocalState<CGFloat?>(nil)
+    /// The stretch being dragged (x from, x to), while it is wider than a click.
+    @StateObject private var drag = LocalState<ClosedRange<CGFloat>?>(nil)
 
     var body: some View {
         GeometryReader { geo in
@@ -15,6 +17,10 @@ struct WaveformView: View {
                     .equatable()
                 GridCanvas(beats: model.beatMarks, bars: model.barMarks, duration: model.duration,
                            loopA: model.loopA, loopB: model.loopB, loopOn: model.loopEnabled)
+                IntroOutroShade(width: w, height: h)
+                if let r = drag.value {
+                    Rectangle().fill(Theme.accent.opacity(0.25)).frame(width: r.upperBound - r.lowerBound, height: h).offset(x: r.lowerBound)
+                }
                 Playhead(clock: model.clock, duration: model.duration, width: w, height: h)
                 if let hx = hover.value, model.duration > 0 {
                     Rectangle().fill(Color.white.opacity(0.25)).frame(width: 1, height: h).offset(x: hx)
@@ -28,11 +34,21 @@ struct WaveformView: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
-                    .onChanged { v in hover.value = min(max(0, v.location.x), w) }
+                    .onChanged { v in
+                        let x = min(max(0, v.location.x), w), x0 = min(max(0, v.startLocation.x), w)
+                        hover.value = x
+                        if model.mode == .offline, abs(x - x0) > 6 { drag.value = min(x, x0)...max(x, x0) } else { drag.value = nil }
+                    }
                     .onEnded { v in
                         hover.value = nil
+                        let r = drag.value
+                        drag.value = nil
                         guard w > 0, model.duration > 0 else { return }
-                        model.seek(to: Double(min(max(0, v.location.x), w) / w) * model.duration)
+                        if let r {
+                            model.setLoop(from: Double(r.lowerBound / w) * model.duration, to: Double(r.upperBound / w) * model.duration)
+                        } else {
+                            model.seek(to: Double(min(max(0, v.location.x), w) / w) * model.duration)
+                        }
                     }
             )
             .onContinuousHover { phase in
