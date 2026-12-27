@@ -17,3 +17,15 @@ Tools/livebench/Sources/CDrumlessEngine
 __pycache__/
 *.pyc
 .DS_Store
+
+# Xcode and editors
+xcuserdata/
+DerivedData/
+*.xcuserstate
+.vscode/
+.idea/
+*.swp
+*~
+
+# Logs and local scratch
+*.log
