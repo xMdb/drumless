@@ -97,18 +97,26 @@ public enum CueFitting {
         public var leads: [Double]
         /// Seconds each word lasts after it is heard.
         public var lengths: [Double]
+        /// The timings, for `CueBuilder`.
+        public var timing: CueBuilder.Timing { CueBuilder.Timing(lengths: lengths, leads: leads) }
     }
 
-    /// Fits words (index = `CueWord.rawValue`) to beats of `beat` seconds: from where it is
-    /// heard, a count must end within 85 % of a beat and a name within 90 %; a longer word is
-    /// shortened, down to 55 % of its length (shorter sounds rushed; such a name then takes a
-    /// second beat, and the count it would talk over is left out).
+    /// Fits words (index = `CueWord.rawValue`) to beats of `beat` seconds. A count must end
+    /// before the next word's sample starts (that word starts early by its lead), with a little
+    /// gap; a name has its two beats (`CueBuilder.nameBeats`) the same way. A longer word is
+    /// shortened, down to 55 % of its length (shorter sounds rushed). At a tempo where even that
+    /// doesn't fit, `CueBuilder` leaves out the count the word would run into.
     public static func fit(_ words: [[Float]], beat: Double, sampleRate: Double = Spec.sampleRate) -> Fitted {
         var out = Fitted(words: [], leads: [], lengths: [])
+        let onsets = words.map { onset($0, sampleRate: sampleRate) }
+        // the next word may start this much before its beat
+        let nextLead = Double(onsets.max() ?? 0) / sampleRate
+        let gap = 0.015
         for (i, w) in words.enumerated() {
             let isCount = i <= CueWord.twelve.rawValue
-            let room = (isCount ? 0.85 : 0.9) * beat
-            let on = onset(w, sampleRate: sampleRate)
+            let span = isCount ? beat : Double(CueBuilder.nameBeats) * beat
+            let room = max(0.3 * span, 0.94 * span - nextLead - gap)
+            let on = onsets[i]
             let heard = Double(w.count - on) / sampleRate
             var x = w
             var ratio = 1.0
@@ -119,65 +127,5 @@ public enum CueFitting {
             out.lengths.append(Double(x.count - on2) / sampleRate)
         }
         return out
-    }
-}
-
-/// The count-in for a live song played from its start, from its saved tempo and beat 1: one bar
-/// of beats leading into the song's first bar line. The count-in's clicks replace the song's
-/// own clicks before that bar line, and when the count-in starts before the stream does, the
-/// stream waits (`preroll`).
-public enum LiveCountIn {
-    public struct Plan: Sendable {
-        /// All the count-in's beats, stream time (for the spoken count).
-        public var beats: ClickSchedule
-        /// The count-in's clicks (stream time, with the click offset).
-        public var clicks: ClickSchedule
-        /// The song's own clicks start here (stream time, with the click offset).
-        public var songClicksFrom: Double
-        /// Seconds the stream waits for the count-in.
-        public var preroll: Double
-    }
-
-    /// `songStart`: stream time of the song's first audible sample.
-    public static func make(songStart s0: Double, grid g: CachedTempo, settings s: MetronomeSettings) -> Plan? {
-        guard s.mode == .followSong, g.bpm > 0 else { return nil }
-        let N = max(1, s.beatsPerBar), p = g.period
-        guard p > 0.15, p < 3 else { return nil }
-        // the first bar line at or after the song's first sound
-        let bar = Double(N) * p
-        let fd = g.firstDownbeat
-        let downbeat = s0 + fd - (Double((fd + 0.03) / bar).rounded(.down)) * bar
-        let off = s.offsetMs / 1000
-        var bt: [Double] = [], bl: [UInt8] = [], ct: [Double] = []
-        for i in 0..<N {
-            let t = downbeat - Double(N - i) * p
-            let level: UInt8 = i == 0 && s.accentDownbeat && N > 1 ? 0 : 1
-            bt.append(t); bl.append(level); ct.append(t + off)
-        }
-        let first = min(bt[0], bt[0] + off)
-        return Plan(beats: ClickSchedule(times: bt, levels: bl), clicks: ClickSchedule(times: ct, levels: bl),
-                    songClicksFrom: downbeat + off - 0.25 * p, preroll: max(0, -first + 0.2))
-    }
-
-    /// The count-in's clicks followed by the song's clicks from its first bar line.
-    public static func merged(_ plan: Plan?, _ song: ClickSchedule) -> ClickSchedule {
-        guard let plan = plan else { return song }
-        let i = song.firstIndex(atOrAfter: plan.songClicksFrom)
-        let b = ClickSchedule(times: Array(song.times[i...]), levels: Array(song.levels[i...]))
-        return merged(plan.clicks, b)
-    }
-
-    /// Two schedules as one, in time order.
-    public static func merged(_ a: ClickSchedule, _ b: ClickSchedule) -> ClickSchedule {
-        if a.count == 0 { return b }
-        if b.count == 0 { return a }
-        var t: [Double] = [], l: [UInt8] = []
-        t.reserveCapacity(a.count + b.count); l.reserveCapacity(a.count + b.count)
-        var i = 0, j = 0
-        while i < a.count || j < b.count {
-            if j >= b.count || (i < a.count && a.times[i] <= b.times[j]) { t.append(a.times[i]); l.append(a.levels[i]); i += 1 }
-            else { t.append(b.times[j]); l.append(b.levels[j]); j += 1 }
-        }
-        return ClickSchedule(times: t, levels: l)
     }
 }

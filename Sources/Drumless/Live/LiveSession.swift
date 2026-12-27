@@ -29,8 +29,6 @@ struct LiveStatus: Equatable {
     var ended = false
     /// Stream time of the song's first audible sample (nil until heard).
     var songStart: Double? = nil
-    /// The click follows a saved tempo map.
-    var mapMode = false
     /// With the intro held: where the click starts (stream time), once known.
     var introHeldUntil: Double? = nil
 }
@@ -52,10 +50,13 @@ final class LiveSession {
     let layout: LiveEngine.Layout
     private(set) var source: CaptureSource
     var onStatus: (@MainActor (LiveStatus) -> Void)?
-    var onSchedule: (@MainActor (ClickSchedule, [Double]) -> Void)?
+    /// A new click schedule (stream time), its bar lines (without the click offset) and the
+    /// stream time of the song's first sound, once known.
+    var onSchedule: (@MainActor (ClickSchedule, [Double], Double?) -> Void)?
     /// The song has ended: its features, for the structure analysis.
     var onSongFeatures: (@MainActor (LiveSongFeatures) -> Void)?
-    /// The count-in's beats (stream time), once decided: for its spoken count.
+    /// The count-in's clicks (stream time, with the click offset), once decided: for its
+    /// spoken count. Empty when this stream has none.
     var onCountIn: (@MainActor (ClickSchedule) -> Void)?
     /// Play a bar of clicks before the song when it starts from the beginning and its tempo and
     /// beat 1 are saved (set before `start` or a restart). Adds a bar of delay behind Music.
@@ -89,18 +90,20 @@ final class LiveSession {
     private let runID = AtomicInt64(0)
     /// "Beat 1 here" requests (handled on the worker, which owns the tracker).
     private let downbeatRequests = AtomicInt64(0)
-    /// Saved structure for the tracker (song time from the first audible sample).
-    private var structure: (tempo: [TempoSegment]?, introEnd: Double?, outroStart: Double?, hold: Bool) = (nil, nil, nil, false)
+    /// The song's saved intro and outro for the tracker (song time from the first audible sample),
+    /// and whether the click holds through them. Apple Music songs don't use a saved tempo map:
+    /// the click follows what it hears.
+    private var structure: (introEnd: Double?, outroStart: Double?, hold: Bool) = (nil, nil, false)
     private let structureVersion = AtomicInt64(0)
 
-    /// Structure known before the song plays, and whether the click holds through intro and outro.
-    func setStructure(tempo: [TempoSegment]?, introEnd: Double?, outroStart: Double?, hold: Bool) {
+    /// Intro and outro known before the song plays, and whether the click holds through them.
+    func setStructure(introEnd: Double?, outroStart: Double?, hold: Bool) {
         settingsLock.lock()
-        structure = (tempo, introEnd, outroStart, hold)
+        structure = (introEnd, outroStart, hold)
         settingsLock.unlock()
         structureVersion.add(1)
     }
-    private func currentStructure() -> (tempo: [TempoSegment]?, introEnd: Double?, outroStart: Double?, hold: Bool) {
+    private func currentStructure() -> (introEnd: Double?, outroStart: Double?, hold: Bool) {
         settingsLock.lock(); defer { settingsLock.unlock() }
         return structure
     }
@@ -184,12 +187,6 @@ final class LiveSession {
         startPipeline(inputRate: t.sampleRate)
     }
 
-    /// The song has been played to its end.
-    var hasEnded: Bool {
-        let e = Int(engine.shared.liveEndFrame.load())
-        return e >= 0 && engine.livePositionFrames >= e
-    }
-
     func setPaused(_ p: Bool) {
         paused.store(p ? 1 : 0)
         engine.setLivePlaying(!p)
@@ -267,8 +264,8 @@ final class LiveSession {
         let featuresCallback = onSongFeatures
         let countInCallback = onCountIn
         let structVer = structureVersion
-        let structureSource = { [weak self] () -> (tempo: [TempoSegment]?, introEnd: Double?, outroStart: Double?, hold: Bool) in
-            self?.currentStructure() ?? (nil, nil, nil, false)
+        let structureSource = { [weak self] () -> (introEnd: Double?, outroStart: Double?, hold: Bool) in
+            self?.currentStructure() ?? (nil, nil, false)
         }
         let statusSink = { (st: LiveStatus) in
             DispatchQueue.main.async {
@@ -282,12 +279,12 @@ final class LiveSession {
                 MainActor.assumeIsolated { countInCallback?(ci) }
             }
         }
-        let scheduleSink = { (sched: ClickSchedule, bars: [Double], release: Bool) in
+        let scheduleSink = { (sched: ClickSchedule, bars: [Double], songStart: Double?, release: Bool) in
             // beats within 0.6 s of playback never change, which covers the hop to the main thread
             DispatchQueue.main.async {
                 guard runs.load() == run else { return }
                 engine.setLiveSchedule(sched)
-                MainActor.assumeIsolated { scheduleCallback?(sched, bars) }
+                MainActor.assumeIsolated { scheduleCallback?(sched, bars, songStart) }
                 // the count-in's clicks and words are in place: the stream may start
                 if release { shared.liveHold.store(0) }
             }
@@ -338,7 +335,7 @@ final class LiveSession {
                 if sv0 != lastStructure {
                     lastStructure = sv0
                     let st = structureSource()
-                    tracker.setStructure(tempo: st.tempo, introEnd: st.introEnd, outroStart: st.outroStart, hold: st.hold)
+                    tracker.setStructure(tempo: nil, introEnd: st.introEnd, outroStart: st.outroStart, hold: st.hold)
                 }
                 let st = strengthValue.load()
                 if st != lastStrength { lastStrength = st; sep.setStrength(Float(st)) }
@@ -375,7 +372,10 @@ final class LiveSession {
                     consumed.add(Int64(n))   // paused: Music is paused too, so this is silence
                     dropped.add(Int64(n))
                 }
-                if tracker.songStart == nil, let s = sep.firstAudibleSample { tracker.setSongStart(Double(s) / Spec.sampleRate) }
+                if tracker.songStart == nil, let s = sep.firstAudibleSample {
+                    tracker.setSongStart(Double(s) / Spec.sampleRate)
+                    lastRevision = -1   // send the schedule again with the song's start (the cues need it)
+                }
                 if countInPending {
                     if let s0 = tracker.songStart {
                         countInPending = false
@@ -385,7 +385,7 @@ final class LiveSession {
                         if !heldIntro, case .grid(let g)? = priorSource().0, let ci = LiveCountIn.make(songStart: s0, grid: g, settings: set) {
                             countInPlan = ci
                             shared.livePrerollFrames.store(Int64(ci.preroll * Spec.sampleRate))
-                            countInSink(ci.beats)
+                            countInSink(ci.clicks)
                             lastRevision = -1   // send the schedule with the count-in now
                             releaseHold = true
                         } else {
@@ -413,7 +413,7 @@ final class LiveSession {
                 if tracker.revision != lastRevision || sv != lastSettings {
                     lastRevision = tracker.revision
                     lastSettings = sv
-                    scheduleSink(LiveCountIn.merged(countInPlan, tracker.schedule(s)), tracker.barLines(s), releaseHold)
+                    scheduleSink(LiveCountIn.merged(countInPlan, tracker.schedule(s)), tracker.barLines(s), tracker.songStart, releaseHold)
                     releaseHold = false
                 }
                 let now = Date()
@@ -438,7 +438,6 @@ final class LiveSession {
                     status.inferenceSeconds = sep.averageInferenceSeconds
                     status.error = errorText
                     status.songStart = tracker.songStart
-                    status.mapMode = tracker.mapActive && s.mode == .followSong
                     status.introHeldUntil = tracker.introHeldUntil
                     let endFrame = shared.liveEndFrame.load()
                     if endFrame >= 0 {

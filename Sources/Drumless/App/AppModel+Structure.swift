@@ -77,6 +77,7 @@ extension AppModel {
         tempoPart = nil
         liveOutline = []
         pushStructureToLive()
+        if mode == .live { refreshCues() }
     }
 
     /// Replaces the song's structure, saves it and rebuilds the click and cues.
@@ -93,15 +94,13 @@ extension AppModel {
     func structureChanged() {
         rebuildSchedule()
         pushStructureToLive()
+        if mode == .live { refreshCues() }
     }
 
     /// The live tracker gets the saved intro, outro and the hold setting (not the tempo map).
     func pushStructureToLive() {
         guard let l = live else { return }
-        let s = structure
-        // Apple Music: the click always follows what it hears (a saved map's tempo isn't used;
-        // the intro and outro are)
-        l.setStructure(tempo: nil, introEnd: s?.introEnd, outroStart: s?.outroStart, hold: holdIntroOutro)
+        l.setStructure(introEnd: structure?.introEnd, outroStart: structure?.outroStart, hold: holdIntroOutro)
     }
 
     /// A live song has ended: analyse the whole of it (features only, no audio) and save its
@@ -267,25 +266,52 @@ extension AppModel {
 
     // MARK: - cues
 
-    /// Shifts bar positions by the "Shift 1" correction (the cue grid has to match the click).
-    func shifted(_ g: BeatGrid, by shift: Int) -> BeatGrid {
-        guard shift != 0 else { return g }
-        var out = g
-        for i in out.barPositions.indices where out.barPositions[i] >= 0 {
-            let N = max(1, out.meters[i])
-            out.barPositions[i] = ((out.barPositions[i] - shift) % N + N) % N
+    /// Places the spoken cues again for whatever is playing: after a new click schedule, a new
+    /// song map, new cue settings, or new word timings.
+    func refreshCues() {
+        switch mode {
+        case .offline: rebuildFileCues()
+        case .live: rebuildLiveCues()
+        default: break
         }
-        return out
     }
 
-    /// Spoken cues for a song stored as a file (song time).
-    func rebuildCues(grid: BeatGrid) {
+    /// The fitted words' timings.
+    private var cueTiming: CueBuilder.Timing { cueVoice.timing }
+
+    /// Spoken cues for a song stored as a file (song time). The words follow the click's own
+    /// beats and bar lines, so every number said is the beat the click plays.
+    private func rebuildFileCues() {
         fitCueVoice(to: schedule)
-        guard cues.enabled, let s = structure else { engine.setCues(.empty); return }
+        guard cues.enabled, let s = structure, !schedule.times.isEmpty else { engine.setCues(.empty); return }
+        let off = metronome.offsetMs / 1000
+        let grid = BeatGrid.counted(click: schedule, barLines: barMarks, offset: off, beatsPerBar: metronome.beatsPerBar)
         let loop: Range<Double>? = loopEnabled ? (loopA ?? 0)..<(loopB ?? 0) : nil
-        let c = CueBuilder.cues(grid: grid, sections: s.sections, tempo: s.tempo, settings: cues, lengths: cueVoice.lengths,
-                                leads: cueVoice.leads, hold: holdRanges, loop: loop.flatMap { $0.isEmpty ? nil : $0 })
-        engine.setCues(c)
+        let c = CueBuilder.cues(grid: grid, sections: s.sections, tempo: s.tempo, settings: cues, timing: cueTiming,
+                                hold: holdRanges, loop: loop.flatMap { $0.isEmpty ? nil : $0 })
+        engine.setCues(c.shifted(by: off))   // with the click offset, like the click
+    }
+
+    /// Spoken cues for the live song (stream time): the count-in's count, then the saved
+    /// sections on the click's beats.
+    private func rebuildLiveCues() {
+        let sched = liveSchedule
+        fitCueVoice(to: sched)
+        guard cues.enabled else { engine.setLiveCues(.empty); return }
+        let counted = CueBuilder.countIn(liveCountInClicks, settings: cues, timing: cueTiming)
+        guard let s = structure, live?.fromSongStart == true, let st = liveSongStart, !liveBars.isEmpty else {
+            engine.setLiveCues(counted); return
+        }
+        let off = metronome.offsetMs / 1000
+        // the song's beats: the count-in's clicks come before them
+        let songFrom = (liveCountInClicks.times.last ?? -.infinity) + 0.05
+        let grid = BeatGrid.counted(click: sched, barLines: liveBars, offset: off, beatsPerBar: metronome.beatsPerBar, from: songFrom)
+        let toStream = { (x: Double) in x + st }
+        let secs = s.sections.map { SongSection(start: toStream($0.start), kind: $0.kind, label: $0.label) }
+        let tempo = s.tempo.map { var x = $0; x.start = toStream(x.start); x.barLine = toStream(x.barLine); return x }
+        let hold = holdRanges.map { toStream($0.lowerBound)..<toStream($0.upperBound) }
+        let c = CueBuilder.cues(grid: grid, sections: secs, tempo: tempo, settings: cues, timing: cueTiming, hold: hold)
+        engine.setLiveCues(CueBuilder.merged(counted, c.shifted(by: off), timing: cueTiming))
     }
 
     /// Fits the spoken words to the click's tempo (the faster parts of it), so every count is
@@ -294,36 +320,5 @@ extension AppModel {
     func fitCueVoice(to sched: ClickSchedule) {
         guard cues.enabled, let beat = CueFitting.typicalBeat(sched.beatTimes) else { return }
         cueVoice.fit(bpm: 60 / beat) { [weak self] bank in self?.cueBankReady(bank) }
-    }
-
-    /// Spoken cues for the live song (stream time): from the click's beats and bar lines and the
-    /// saved sections.
-    func rebuildLiveCues(schedule sched: ClickSchedule, bars: [Double]) {
-        fitCueVoice(to: sched)
-        // the count-in's spoken count
-        let counted = CueBuilder.countIn(liveCountInBeats, settings: cues, leads: cueVoice.leads)
-        guard cues.enabled, let s = structure, live?.fromSongStart == true, let st = liveStatus.songStart, !bars.isEmpty else {
-            engine.setLiveCues(counted); return
-        }
-        let off = metronome.offsetMs / 1000
-        var g = BeatGrid()
-        var bi = 0
-        var pos = -1
-        let N = max(1, metronome.beatsPerBar)
-        // the song's beats (the count-in's clicks come before them)
-        let songFrom = (liveCountInBeats.times.last ?? -.infinity) + off + 0.05
-        for (t, l) in zip(sched.times, sched.levels) where l <= 1 && t > songFrom {
-            let raw = t - off
-            while bi < bars.count && bars[bi] < raw - 0.02 { bi += 1 }
-            if bi < bars.count && abs(bars[bi] - raw) < 0.02 { pos = 0 } else if pos >= 0 { pos = (pos + 1) % N }
-            g.append(raw, pos, N)
-        }
-        let toStream = { (x: Double) in x + st }
-        let secs = s.sections.map { SongSection(start: toStream($0.start), kind: $0.kind, label: $0.label) }
-        let tempo = s.tempo.map { var x = $0; x.start = toStream(x.start); x.barLine = toStream(x.barLine); return x }
-        let hold = holdRanges.map { toStream($0.lowerBound)..<toStream($0.upperBound) }
-        let c = CueBuilder.cues(grid: g, sections: secs, tempo: tempo, settings: cues, lengths: cueVoice.lengths,
-                                leads: cueVoice.leads, hold: hold)
-        engine.setLiveCues(LiveCountIn.merged(counted, c))
     }
 }

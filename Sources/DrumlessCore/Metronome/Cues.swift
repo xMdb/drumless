@@ -1,8 +1,9 @@
 import Foundation
 
 /// Spoken counts and section cues, like the guide track bands run from Ableton Live or the
-/// Playback app: a voice names the next section in the bar before it ("Chorus, two, three,
-/// four") and counts you in ("one, two, three, four").
+/// Playback app: a voice names the next section on beat 1 of the bar before it, then counts
+/// that bar's last beats with the click ("Chorus · three, four"), and counts you in ("one, two,
+/// three, four").
 public struct CueSettings: Codable, Equatable, Sendable {
     /// Cues on or off.
     public var enabled = false
@@ -10,7 +11,7 @@ public struct CueSettings: Codable, Equatable, Sendable {
     public var countIn = true
     /// Name each section in the bar before it starts.
     public var sections = true
-    /// After the section name, count the rest of that bar ("Chorus, three, four").
+    /// After the section name, count the end of that bar ("Chorus · three, four").
     public var countAfterName = true
     /// How many bars before a section its name is spoken (1 or 2).
     public var leadBars = 1

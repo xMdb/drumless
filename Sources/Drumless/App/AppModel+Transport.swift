@@ -26,9 +26,8 @@ extension AppModel {
                     // the count-in starts a little early, so the first word can start before its beat
                     let p0 = tb - Double(N) * period - CueFitting.maxLead
                     let ci = MetronomeBuilder.countIn(endingAt: tb, period: period, beatsPerBar: N)
-                    fitCueVoice(to: ci)
                     engine.play(from: Int(start * Spec.sampleRate), countIn: ci,
-                                countInCues: CueBuilder.countIn(ci, settings: cues, leads: cueVoice.leads),
+                                countInCues: CueBuilder.countIn(ci, settings: cues, timing: cueVoice.timing),
                                 countInSeconds: max(0, start - p0))
                 } else {
                     engine.play(from: Int(start * Spec.sampleRate), countIn: nil, countInSeconds: 0)
@@ -126,6 +125,8 @@ extension AppModel {
         structure = nil
         liveOutline = []
         liveBars = []
+        liveSongStart = nil
+        liveCountInClicks = .empty
         structureNote = nil
         engine.setCues(.empty)
         isPlaying = false

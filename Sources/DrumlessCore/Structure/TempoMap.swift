@@ -94,3 +94,47 @@ extension MetronomeBuilder {
         return ClickSchedule(times: times, levels: levels)
     }
 }
+
+extension BeatGrid {
+    /// The click's beats, numbered the way the click counts them, for the spoken cues: every
+    /// beat (level 0 or 1) of `click` from `from` on, with its place in the bar counted from the
+    /// nearest bar line before it. `barLines` are the click's bar lines without the click
+    /// offset (where it accents beat 1, or would). Beats before the first bar line count back
+    /// from it (a pickup bar of 4/4 ends "three, four"). Times are without the click offset.
+    public static func counted(click: ClickSchedule, barLines: [Double], offset: Double, beatsPerBar: Int,
+                               from: Double = -.infinity) -> BeatGrid {
+        let N = max(1, beatsPerBar)
+        let beats = zip(click.times, click.levels).filter { $0.1 <= 1 && $0.0 >= from }.map { $0.0 - offset }
+        var g = BeatGrid()
+        guard !beats.isEmpty else { return g }
+        // index of each bar line's beat (a bar line matches a beat within 20 ms)
+        var isBar = [Bool](repeating: false, count: beats.count)
+        var j = 0
+        for (i, t) in beats.enumerated() {
+            while j < barLines.count && barLines[j] < t - 0.02 { j += 1 }
+            if j < barLines.count && abs(barLines[j] - t) <= 0.02 { isBar[i] = true }
+        }
+        guard let firstBar = isBar.firstIndex(of: true) else {
+            for t in beats { g.append(t, -1, N) }
+            return g
+        }
+        var start = firstBar
+        for i in beats.indices {
+            if i >= firstBar && isBar[i] { start = i }
+            let pos: Int
+            let meter: Int
+            if i < firstBar {
+                pos = ((N - (firstBar - i)) % N + N) % N
+                meter = N
+            } else if let next = isBar[(i + 1)...].firstIndex(of: true) {
+                pos = i - start
+                meter = next - start          // beats in this bar, up to the next bar line
+            } else {
+                pos = (i - start) % N         // after the last bar line: bars of N beats
+                meter = N
+            }
+            g.append(beats[i], pos, meter)
+        }
+        return g
+    }
+}

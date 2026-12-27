@@ -39,6 +39,17 @@ extension AppModel {
         rebuildSchedule()
     }
 
+    /// Shifts bar positions by the "Shift 1" correction, the way the click applies it.
+    static func shifted(_ g: BeatGrid, by shift: Int) -> BeatGrid {
+        guard shift != 0 else { return g }
+        var out = g
+        for i in out.barPositions.indices where out.barPositions[i] >= 0 {
+            let N = max(1, out.meters[i])
+            out.barPositions[i] = ((out.barPositions[i] - shift) % N + N) % N
+        }
+        return out
+    }
+
     func rebuildSchedule() {
         switch mode {
         case .live:
@@ -46,38 +57,38 @@ extension AppModel {
         default:
             guard let a = analysis, duration > 0 else { schedule = .empty; engine.setSchedule(.empty); return }
             // the beats the click plays, with their place in the bar: a song map with tempo
-            // changes drives them directly; otherwise the analysis does (as it always did)
-            var unshifted = metronome
-            unshifted.downbeatShift = 0
-            let grid: BeatGrid
+            // changes drives them directly; otherwise the analysis does
+            let grid: BeatGrid       // the click's beats, beat 1 where the click accents it
             let s: ClickSchedule
             if metronome.mode == .followSong, let st = structure, st.hasTempoChanges || st.editedTempo {
                 let g = TempoMapGrid.beats(st.tempo, to: duration, multiplier: metronome.tempoMultiplier)
                 s = MetronomeBuilder.schedule(grid: g, metronome, hold: holdRanges)
-                grid = shifted(g, by: metronome.downbeatShift)
+                grid = Self.shifted(g, by: metronome.downbeatShift)
             } else {
                 let (b, d) = MetronomeBuilder.beats(a, metronome, duration: duration, steadyAnchor: steadyAnchor)
                 grid = TempoMapGrid.grid(beats: b, downbeat: d, beatsPerBar: metronome.beatsPerBar)
                 let hold = metronome.mode == .followSong ? holdRanges : []
+                var unshifted = metronome
+                unshifted.downbeatShift = 0      // the grid already has the shift
                 s = hold.isEmpty ? MetronomeBuilder.schedule(a, metronome, duration: duration, steadyAnchor: steadyAnchor)
                     : MetronomeBuilder.schedule(grid: grid, unshifted, hold: hold)
             }
             schedule = s
             engine.setSchedule(s)
-            rebuildCues(grid: grid)
+            // beat and bar marks for the overview (without the click offset). Bar lines are where
+            // the click accents beat 1; with no accent, the grid's bar lines.
             let off = metronome.offsetMs / 1000
             var beats: [Double] = [], bars: [Double] = []
+            let accented = metronome.accentDownbeat && metronome.beatsPerBar > 1
             for (t, l) in zip(s.times, s.levels) where l <= 1 {
-                if l == 0 { bars.append(t - off) } else { beats.append(t - off) }
+                if l == 0 && accented { bars.append(t - off) } else { beats.append(t - off) }
             }
-            if !metronome.accentDownbeat || metronome.beatsPerBar <= 1 {
-                // still show bar lines
-                let (b, d) = MetronomeBuilder.beats(a, metronome, duration: duration, steadyAnchor: steadyAnchor)
-                let N = max(1, metronome.beatsPerBar)
-                bars = b.enumerated().filter { (($0.offset - d) % N + N) % N == 0 }.map { $0.element }
+            if !accented {
+                bars = zip(grid.times, grid.barPositions).filter { $0.1 == 0 }.map { $0.0 }
             }
             beatMarks = beats
             barMarks = bars
+            refreshCues()
         }
     }
 
@@ -261,7 +272,7 @@ extension AppModel {
         } else {
             engine.setLoop(start: nil, end: nil)
         }
-        if cues.enabled && mode == .offline { rebuildSchedule() }   // the cue before the loop's end names its start
+        if cues.enabled && mode == .offline { refreshCues() }   // the cue before the loop's end names its start
     }
 }
 
@@ -272,15 +283,14 @@ extension AppModel {
         if let d = try? JSONEncoder().encode(cues) { save("cues", d) }
         applyGains()
         if cues.voiceID != old.voiceID || (cues.enabled && !cueVoice.isReady) { cueVoice.prepare(voiceID: cues.voiceID) { [weak self] bank in self?.cueBankReady(bank) } }
-        rebuildSchedule()
-        if mode == .live { rebuildLiveCues(schedule: liveSchedule, bars: liveBars) }
+        refreshCues()
     }
 
     /// New cue samples (another voice, your recordings, or fitted to a new tempo): place the
     /// cues again with their timings.
     func cueBankReady(_ bank: SampleBank) {
         engine.setCueBank(bank)
-        if mode == .live { rebuildLiveCues(schedule: liveSchedule, bars: liveBars) } else { rebuildSchedule() }
+        refreshCues()
     }
 
     /// Words you recorded yourself, from a folder of audio files named after the words.
@@ -303,6 +313,11 @@ extension AppModel {
             alertMessage = parts.joined(separator: " ")
         }
         cueVoice.reloadRecordings(voiceID: cues.voiceID)
+    }
+
+    /// Speaks the words again with the chosen voice (after changing the system voice).
+    func updateCueWords() {
+        cueVoice.prepare(voiceID: cues.voiceID, again: true) { [weak self] bank in self?.cueBankReady(bank) }
     }
 
     func clearCueRecordings() {

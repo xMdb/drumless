@@ -17,6 +17,15 @@ struct SettingsView: View {
     }
 }
 
+/// Why the cues can't speak, or what they do.
+@MainActor
+private struct CueProblemCaption: View {
+    @ObservedObject var voice: CueVoice
+    var body: some View {
+        Caption(voice.problem ?? "Like an Ableton guide track: in the bar before the chorus you hear \"Chorus\" on beat 1, then \"three, four\" with the click. Every word is fitted to the tempo and heard on its beat, on its own channel, so no word cuts off another or a click. Cues play wherever the click plays. Songs need a song map (sections) for section names.")
+    }
+}
+
 private struct Caption: View {
     let text: String
     init(_ t: String) { text = t }
@@ -102,20 +111,23 @@ private struct ClickSettings: View {
                 Group {
                     Toggle("Count the count-in", isOn: $model.cues.countIn)
                     Toggle("Name each section in the bar before it", isOn: $model.cues.sections)
-                    Toggle("Count the rest of that bar after the name", isOn: $model.cues.countAfterName)
+                    Toggle("Count the end of that bar after the name", isOn: $model.cues.countAfterName)
                     Picker("Say the name", selection: $model.cues.leadBars) {
                         Text("1 bar before").tag(1)
                         Text("2 bars before").tag(2)
                     }
                     Toggle("Say \"tempo change\" before a tempo change", isOn: $model.cues.tempoChanges)
                     Picker("Voice", selection: $model.cues.voiceID) {
-                        Text("Best installed voice").tag(String?.none)
-                        ForEach(CueVoice.voices(), id: \.id) { v in Text(v.name).tag(String?.some(v.id)) }
+                        ForEach(CueVoice.options()) { v in Text(v.name).tag(v.id) }
                     }
-                    if CueVoice.isBasic(model.cues.voiceID) {
-                        Caption("This is a basic voice. For a natural one, download a Premium or Enhanced English voice in System Settings › Accessibility › Spoken Content › System voice › Manage Voices, then pick it here.")
+                    if model.cues.voiceID == nil {
+                        Caption("Drumless speaks with your system voice. To hear a Siri voice, choose it under System Settings › Accessibility › Read & Speak › System voice (any Siri voice works, including the Apple Intelligence ones), then press Update words. Apple doesn't let apps pick a Siri voice by name.")
+                    } else if CueVoice.isBasic(model.cues.voiceID) {
+                        Caption("This is a basic voice. For a natural one, download a Premium or Enhanced voice under System Settings › Accessibility › Read & Speak › System voice › Manage Voices, then pick it here.")
                     }
                     HStack {
+                        Button("Update words") { model.updateCueWords() }
+                            .help("Speak the words again, for example after choosing another system voice")
                         Button("Use your own recordings…") { model.importCueRecordings() }
                         if model.cueRecordingCount > 0 {
                             Button("Remove recordings") { model.clearCueRecordings() }
@@ -128,7 +140,7 @@ private struct ClickSettings: View {
                     }
                 }
                 .disabled(!model.cues.enabled)
-                Caption(model.cueVoice.problem ?? "Like an Ableton guide track: \"Chorus, two, three, four\" in the bar before the chorus. Each word is fitted to the tempo and heard exactly on its beat. Cues play wherever the click plays. Songs need a song map (sections) for section names.")
+                CueProblemCaption(voice: model.cueVoice)
             }
         }
         .formStyle(.grouped)

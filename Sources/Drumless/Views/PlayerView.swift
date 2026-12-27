@@ -111,7 +111,7 @@ struct BigTempoView: View {
     }
     private var tempoString: String {
         guard let bpm = model.displayBPM else { return "" }
-        if model.mode == .live, model.tempoPart == nil, !model.liveStatus.final, model.metronome.mode != .steady { return String(format: "≈%.0f", bpm) }
+        if model.mode == .live, !model.liveStatus.final, model.metronome.mode != .steady { return String(format: "≈%.0f", bpm) }
         return String(format: "%.1f", bpm)
     }
     private var emptyCaption: String { model.mode == .live ? "detecting tempo…" : "BPM" }
@@ -375,10 +375,7 @@ struct PracticePanel: View {
 @MainActor
 struct LivePanel: View {
     @EnvironmentObject var model: AppModel
-    static func tempoText(_ st: LiveStatus, model: AppModel) -> String {
-        if let p = model.tempoPartText {
-            return model.tempoPartBPM.map { String(format: "%.1f BPM · song map, ", $0) + p } ?? "free time · song map, " + p
-        }
+    static func tempoText(_ st: LiveStatus) -> String {
         guard let b = st.bpm, st.locked else { return "listening…" }
         if st.fromCache { return String(format: "%.1f BPM · saved", b) }
         if st.final { return String(format: "%.1f BPM · locked", b) }
@@ -396,20 +393,14 @@ struct LivePanel: View {
                     .font(.callout).foregroundStyle(.secondary).lineLimit(3)
                 LevelMeter(level: model.liveFinished ? 0 : st.inputLevel)
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 3) {
-                    StatRow(label: "Tempo", value: LivePanel.tempoText(st, model: model))
+                    StatRow(label: "Tempo", value: LivePanel.tempoText(st))
                     StatRow(label: "Tempo from", value: model.tempoSourceLabel.isEmpty ? "listening to the song" : model.tempoSourceLabel)
                     if let o = model.originalTempo {
                         GridRow {
                             Text("Original from").foregroundStyle(.secondary)
                             HStack(spacing: 6) {
                                 Text(o.label)
-                                if let parts = model.originalTempoParts {
-                                    if parts.contains(where: { model.structure?.tempo[$0].bpm.map { abs($0 - o.bpm) > 0.05 } ?? false }) {
-                                        Button(String(format: "Use %.1f for ", o.bpm) + (parts.count == 1 ? "part \(parts[0] + 1)" : "\(parts.count) parts")) { model.useOriginalTempo() }
-                                            .controlSize(.mini)
-                                            .help("Databases give one tempo per song. This makes it the tempo of the parts near it in the song map; the other parts keep theirs.")
-                                    }
-                                } else if model.songTempoOverride.map({ abs($0 - o.bpm) > 0.05 }) ?? true, model.tempoSourceLabel != o.sources {
+                                if model.songTempoOverride.map({ abs($0 - o.bpm) > 0.05 }) ?? true, model.tempoSourceLabel != o.sources {
                                     Button("Use \(String(format: "%.1f", o.bpm))") { model.useOriginalTempo() }
                                         .controlSize(.mini)
                                         .help("Make the databases' tempo this song's tempo. The click switches to it now and on every play.")

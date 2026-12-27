@@ -150,8 +150,10 @@ final class AppModel: ObservableObject {
     var parkedLive: LiveSession?
     /// Bar lines of the live click (stream time), for the cues.
     var liveBars: [Double] = []
-    /// The live count-in's beats (stream time), when this play has one.
-    var liveCountInBeats: ClickSchedule = .empty
+    /// The live count-in's clicks (stream time, with the click offset), when this play has one.
+    var liveCountInClicks: ClickSchedule = .empty
+    /// Stream time of the live song's first sound, once heard.
+    var liveSongStart: Double?
     /// How many cue words you have recorded yourself.
     @Published var cueRecordingCount = CueRecordings.recordedWords().count
     /// Song maps (tempo map, sections, intro and outro) per song.

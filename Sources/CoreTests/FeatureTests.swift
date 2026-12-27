@@ -13,8 +13,8 @@ func runFeatureTests() {
         var cs = CueSettings(); cs.enabled = true
         let c = CueBuilder.cues(grid: g, sections: secs, tempo: map, settings: cs)
         let at = { (t: Double) -> CueWord? in c.times.firstIndex { abs($0 - t) < 1e-6 }.map { CueWord(rawValue: Int(c.levels[$0]))! } }
-        check(at(14) == .chorus && at(14.5) == .two && at(15) == .three && at(15.5) == .four,
-              "\"Chorus\" on beat 1 of the bar before, then \"two, three, four\"")
+        check(at(14) == .chorus && at(14.5) == nil && at(15) == .three && at(15.5) == .four,
+              "\"Chorus\" on beat 1 of the bar before, beat 2 left to it, then \"three, four\"")
         var slow = cs; slow.enabled = true
         let fast = CueBuilder.cues(grid: TempoMapGrid.beats([TempoSegment(start: 0, bpm: 200, beatsPerBar: 4, barLine: 0)], to: 30),
                                    sections: [SongSection(start: 0, kind: .verse), SongSection(start: 9.6, kind: .instrumental)], tempo: [], settings: slow)
@@ -24,7 +24,8 @@ func runFeatureTests() {
         cs.leadBars = 2
         let c2 = CueBuilder.cues(grid: g, sections: secs, tempo: map, settings: cs)
         let at2 = { (t: Double) -> CueWord? in c2.times.firstIndex { abs($0 - t) < 1e-6 }.map { CueWord(rawValue: Int(c2.levels[$0]))! } }
-        check(at2(12) == .chorus && at2(14) == .one && at2(15.5) == .four, "two bars ahead: the name, then the whole last bar counted")
+        check(at2(12) == .chorus && at2(12.5) == nil && at2(13) == .three && at2(14) == .one && at2(15.5) == .four,
+              "two bars ahead: the name, \"three, four\", then the whole last bar counted")
         cs.leadBars = 1
         // a tempo change with no section at it
         let map2 = [TempoSegment(start: 0, bpm: 120, beatsPerBar: 4, barLine: 0), TempoSegment(start: 24, bpm: 90, beatsPerBar: 4, barLine: 24)]
@@ -35,7 +36,7 @@ func runFeatureTests() {
         let m34 = [TempoSegment(start: 0, bpm: 90, beatsPerBar: 3, barLine: 0)]
         let c4 = CueBuilder.cues(grid: TempoMapGrid.beats(m34, to: 40), sections: [SongSection(start: 0, kind: .verse), SongSection(start: 16, kind: .bridge)], tempo: m34, settings: cs)
         let words4 = zip(c4.times, c4.levels).filter { $0.0 >= 14 && $0.0 < 16 }.map { CueWord(rawValue: Int($0.1))! }
-        check(words4 == [.bridge, .two, .three], "3/4: \"Bridge, two, three\" (got \(words4.map(\.text)))")
+        check(words4 == [.bridge, .three], "3/4: \"Bridge\", then \"three\" (got \(words4.map(\.text)))")
         // held intro: no cue inside it except the count into the band
         let held = CueBuilder.cues(grid: g, sections: [SongSection(start: 0, kind: .intro), SongSection(start: 8, kind: .verse), SongSection(start: 16, kind: .chorus)],
                                    tempo: map, settings: cs, hold: [0..<8])
@@ -144,11 +145,6 @@ func runFeatureTests() {
 
     print("Song structure edits")
     do {
-        let multi = SongStructure(duration: 160, tempo: [TempoSegment(start: 0, bpm: 112.5), TempoSegment(start: 43, bpm: 111),
-                                                         TempoSegment(start: 69, bpm: 112.5), TempoSegment(start: 120, bpm: 99)])
-        check(multi.parts(nearBPM: 110.8) == [0, 1, 2], "a database's one tempo (110.8) belongs to the parts near it, not to the 99 BPM part")
-        check(multi.parts(nearBPM: 49.5) == [3], "half time counts as near (49.5 for the 99 BPM part)")
-        check(multi.parts(nearBPM: 140) == [0, 2], "with no part near, the closest one")
         var s = SongStructure(duration: 100, tempo: [TempoSegment(start: 3, bpm: 120), TempoSegment(start: 50, bpm: 100), TempoSegment(start: 50.2, bpm: 101)],
                               sections: [SongSection(start: 40, kind: .chorus), SongSection(start: 0, kind: .verse), SongSection(start: 120, kind: .outro)],
                               introEnd: 0, outroStart: 99.99)

@@ -51,6 +51,12 @@ open class AVSpeechSynthesisVoice: NSObject {
     open var name: String { "" }
     open var language: String { "" }
     open var quality: AVSpeechSynthesisVoiceQuality { .default }
+    public struct Traits: OptionSet, Sendable {
+        public let rawValue: UInt
+        public init(rawValue: UInt) { self.rawValue = rawValue }
+        public static let isNoveltyVoice = Traits(rawValue: 1), isPersonalVoice = Traits(rawValue: 2)
+    }
+    open var voiceTraits: Traits { [] }
 }
 public enum AVSpeechSynthesisVoiceQuality: Int, Sendable { case `default` = 1, enhanced, premium }
 open class AVSpeechUtterance: NSObject {

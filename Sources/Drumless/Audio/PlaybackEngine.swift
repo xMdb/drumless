@@ -202,7 +202,6 @@ final class PlaybackEngine {
     }
 
     var livePositionFrames: Int { Int(shared.livePosition.load()) }
-    var liveBufferedFrames: Int { Int(shared.liveBuffered.load()) }
 
     // MARK: click on its own output
 

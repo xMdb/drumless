@@ -42,7 +42,6 @@ public final class RenderShared: @unchecked Sendable {
     public let liveActive = AtomicInt64(0)
     public let liveSeq = AtomicInt64(0)
     public let livePosition = AtomicInt64(0)
-    public let liveBuffered = AtomicInt64(0)
     public let livePlaying = AtomicInt64(0)
     public let underruns = AtomicInt64(0)
     /// Live stream end (stream frame), -1 while the song is still coming in.
@@ -235,6 +234,8 @@ public final class ClickRenderer {
     private var songStart: Double = 0      // regular clicks start here (after a count-in)
     private var cursor = 0, ciCursor = 0, cueCursor = 0, ciCueCursor = 0
     private var voices = VoicePool()
+    /// Spoken cues have their own channel: a click can never take a word's voice, or cut it.
+    private var cueVoices = VoicePool()
     private var epoch: Int64 = 0
     private let sr = Spec.sampleRate
 
@@ -257,7 +258,7 @@ public final class ClickRenderer {
             lastSeek = seq
             songStart = Double(shared.seekTarget.load()) - shared.clickLatencyFrames.load() * rate
             pos = songStart - Double(shared.countInFrames.load())
-            voices.clear()
+            voices.clear(); cueVoices.clear()
             resync = true
             epoch &+= 1
         }
@@ -274,7 +275,7 @@ public final class ClickRenderer {
                                 playing: playing, live: false, epoch: epoch)
         guard playing, let bank = bank else {
             // let ringing clicks finish instead of cutting them off
-            if voices.isSounding && !separate { voices.render(into: l, r, frames: frames); return false }
+            if (voices.isSounding || cueVoices.isSounding), !separate { voices.render(into: l, r, frames: frames); cueVoices.render(into: l, r, frames: frames); return false }
             return true
         }
         let clickG: Float = shared.clickOn.load() != 0 ? Float(shared.clickGain.load()) : 0
@@ -301,8 +302,8 @@ public final class ClickRenderer {
                     fireEvents(countIn, &ciCursor, from: a, to: b, notBefore: -.infinity, base: done, framesPerSecond: fps, bank: bank, gain: clickG, voices: &voices)
                 }
                 if cueG > 0 {
-                    fireEvents(cues, &cueCursor, from: a, to: b, notBefore: songStart / sr, base: done, framesPerSecond: fps, bank: cueBank, gain: cueG, voices: &voices)
-                    fireEvents(countInCues, &ciCueCursor, from: a, to: b, notBefore: -.infinity, base: done, framesPerSecond: fps, bank: cueBank, gain: cueG, voices: &voices)
+                    fireEvents(cues, &cueCursor, from: a, to: b, notBefore: songStart / sr, base: done, framesPerSecond: fps, bank: cueBank, gain: cueG, voices: &cueVoices)
+                    fireEvents(countInCues, &ciCueCursor, from: a, to: b, notBefore: -.infinity, base: done, framesPerSecond: fps, bank: cueBank, gain: cueG, voices: &cueVoices)
                 }
             }
             // keep the cursors moving either way
@@ -311,8 +312,8 @@ public final class ClickRenderer {
             pos = segEnd
             done += seg
         }
-        if separate { voices.clear(); return true }
-        voices.render(into: l, r, frames: frames)
+        if separate { voices.clear(); cueVoices.clear(); return true }
+        voices.render(into: l, r, frames: frames); cueVoices.render(into: l, r, frames: frames)
         return false
     }
 }
@@ -337,6 +338,8 @@ public final class LiveRenderer {
     private var seq: Int64 = -1
     private var cursor = 0, cueCursor = 0
     private var voices = VoicePool()
+    /// Spoken cues have their own channel: a click can never take a word's voice, or cut it.
+    private var cueVoices = VoicePool()
     private var waiting = true
     private var countdown = 0
     private var prerollLeft = 0      // count-in frames still to play before the stream
@@ -407,7 +410,7 @@ public final class LiveRenderer {
             return !fadeOut(old, l: l, r: r, frames: frames)
         }
         let sq = shared.liveSeq.load()
-        if sq != seq { seq = sq; waiting = true; countdown = 0; voices.clear(); newSchedule = true; epoch &+= 1; prerollTaken = false; prerollLeft = 0 }
+        if sq != seq { seq = sq; waiting = true; countdown = 0; voices.clear(); cueVoices.clear(); newSchedule = true; epoch &+= 1; prerollTaken = false; prerollLeft = 0 }
         guard let ring = ring else { return true }
         var streamPos = ring.totalRead
         if newSchedule {
@@ -415,7 +418,6 @@ public final class LiveRenderer {
             cueCursor = cues.firstIndex(atOrAfter: Double(streamPos - prerollLeft) / sr)
         }
         let avail = ring.availableToRead
-        shared.liveBuffered.store(Int64(avail))
         func idle() -> Bool {
             shared.timeline.publish(hostSeconds: hostSeconds, songSeconds: Double(streamPos) / sr, rate: 1, regularFrom: -.infinity,
                                     playing: false, live: true, epoch: epoch)
@@ -466,18 +468,18 @@ public final class LiveRenderer {
                 }
                 if shared.cuesOn.load() != 0 {
                     fireEvents(cues, &cueCursor, from: from, to: to, notBefore: -.infinity, base: 0, framesPerSecond: sr, bank: cueBank,
-                               gain: Float(shared.cueGain.load()), voices: &voices)
+                               gain: Float(shared.cueGain.load()), voices: &cueVoices)
                 }
             }
             skipEvents(schedule, &cursor, before: to); skipEvents(cues, &cueCursor, before: to)
             prerollLeft -= n
             off = n
             if off >= frames || prerollLeft > 0 {
-                if !separate { voices.render(into: l, r, frames: off) }
+                if !separate { voices.render(into: l, r, frames: off); cueVoices.render(into: l, r, frames: off) }
                 return false
             }
             // the stream starts in this buffer, right after the count-in
-            if avail == 0 { if !separate { voices.render(into: l, r, frames: off) }; waiting = true; return false }
+            if avail == 0 { if !separate { voices.render(into: l, r, frames: off); cueVoices.render(into: l, r, frames: off) }; waiting = true; return false }
         }
         if !sounding { fadeInLeft = Declick.fadeIn }   // resuming after silence (start, pause, dropout)
         if off == 0 {
@@ -507,11 +509,11 @@ public final class LiveRenderer {
             }
             if shared.cuesOn.load() != 0 {
                 fireEvents(cues, &cueCursor, from: from, to: to, notBefore: -.infinity, base: off, framesPerSecond: sr, bank: cueBank,
-                           gain: Float(shared.cueGain.load()), voices: &voices)
+                           gain: Float(shared.cueGain.load()), voices: &cueVoices)
             }
         }
         skipEvents(schedule, &cursor, before: to); skipEvents(cues, &cueCursor, before: to)
-        if !separate { voices.render(into: l, r, frames: off + got) }
+        if !separate { voices.render(into: l, r, frames: off + got); cueVoices.render(into: l, r, frames: off + got) }
         streamPos += got
         shared.livePosition.store(Int64(streamPos))
         return false
@@ -529,6 +531,8 @@ public final class FollowerClickRenderer {
     /// Seconds between rendering and hearing on this output.
     public let ownLatency = AtomicDouble(0)
     private var voices = VoicePool()
+    /// Spoken cues have their own channel: a click can never take a word's voice, or cut it.
+    private var cueVoices = VoicePool()
     private var version = -1
     private var schedule: ClickSchedule = .empty, countIn: ClickSchedule = .empty
     private var cues: ClickSchedule = .empty, countInCues: ClickSchedule = .empty
@@ -559,7 +563,7 @@ public final class FollowerClickRenderer {
         let separate = shared.clickRoute.load() == ClickRoute.separate.rawValue
         guard separate, let snap = shared.timeline.read(), snap.playing, let bank = bank else {
             expected = .nan
-            if voices.isSounding { voices.render(into: l, r, frames: frames); return false }
+            if voices.isSounding || cueVoices.isSounding { voices.render(into: l, r, frames: frames); cueVoices.render(into: l, r, frames: frames); return false }
             return true
         }
         let rate = max(0.25, snap.rate)
@@ -575,7 +579,7 @@ public final class FollowerClickRenderer {
             cursors[0] = schedule.firstIndex(atOrAfter: regular); cursors[1] = countIn.firstIndex(atOrAfter: s0)
             cursors[2] = cues.firstIndex(atOrAfter: regular); cursors[3] = countInCues.firstIndex(atOrAfter: s0)
             cursors[4] = liveSchedule.firstIndex(atOrAfter: s0); cursors[5] = liveCues.firstIndex(atOrAfter: s0)
-            if jumped { voices.clear() }
+            if jumped { voices.clear(); cueVoices.clear() }
         }
         lastEpoch = snap.epoch; lastLive = snap.live
         let clickG: Float = shared.clickOn.load() != 0 ? Float(shared.clickGain.load()) : 0
@@ -598,15 +602,15 @@ public final class FollowerClickRenderer {
             let b = a + Double(seg) / fps
             if snap.live {
                 if clickG > 0 { fireEvents(liveSchedule, &cursors[4], from: a, to: b, notBefore: -.infinity, base: done, framesPerSecond: fps, bank: bank, gain: clickG, voices: &voices) }
-                if cueG > 0 { fireEvents(liveCues, &cursors[5], from: a, to: b, notBefore: -.infinity, base: done, framesPerSecond: fps, bank: cueBank, gain: cueG, voices: &voices) }
+                if cueG > 0 { fireEvents(liveCues, &cursors[5], from: a, to: b, notBefore: -.infinity, base: done, framesPerSecond: fps, bank: cueBank, gain: cueG, voices: &cueVoices) }
             } else {
                 if clickG > 0 {
                     fireEvents(schedule, &cursors[0], from: a, to: b, notBefore: snap.regularFrom, base: done, framesPerSecond: fps, bank: bank, gain: clickG, voices: &voices)
                     fireEvents(countIn, &cursors[1], from: a, to: b, notBefore: -.infinity, base: done, framesPerSecond: fps, bank: bank, gain: clickG, voices: &voices)
                 }
                 if cueG > 0 {
-                    fireEvents(cues, &cursors[2], from: a, to: b, notBefore: snap.regularFrom, base: done, framesPerSecond: fps, bank: cueBank, gain: cueG, voices: &voices)
-                    fireEvents(countInCues, &cursors[3], from: a, to: b, notBefore: -.infinity, base: done, framesPerSecond: fps, bank: cueBank, gain: cueG, voices: &voices)
+                    fireEvents(cues, &cursors[2], from: a, to: b, notBefore: snap.regularFrom, base: done, framesPerSecond: fps, bank: cueBank, gain: cueG, voices: &cueVoices)
+                    fireEvents(countInCues, &cursors[3], from: a, to: b, notBefore: -.infinity, base: done, framesPerSecond: fps, bank: cueBank, gain: cueG, voices: &cueVoices)
                 }
             }
             skipEvents(schedule, &cursors[0], before: b); skipEvents(countIn, &cursors[1], before: b)
@@ -617,7 +621,7 @@ public final class FollowerClickRenderer {
         }
         expected = a
         _ = span
-        voices.render(into: l, r, frames: frames)
+        voices.render(into: l, r, frames: frames); cueVoices.render(into: l, r, frames: frames)
         return false
     }
 }
