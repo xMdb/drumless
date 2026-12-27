@@ -263,10 +263,21 @@ public final class SongGridLock {
     public private(set) var lastEstimate: ConstantGridEstimate?
     /// BPM known before listening (Deezer / cache); helps the first lock.
     public var priorBPM: Double?
+    /// The latest whole-song tempo reading of the analysis, and whether the last three agree (≤ 1 %).
+    public private(set) var analysisTempo: Double?
+    public private(set) var analysisTempoStable = false
+    private var tempoReadings: [Double] = []
+    public func noteAnalysisTempo(_ bpm: Double) {
+        tempoReadings.append(bpm)
+        if tempoReadings.count > 3 { tempoReadings.removeFirst() }
+        analysisTempo = bpm
+        analysisTempoStable = tempoReadings.count == 3 && (tempoReadings.max()! / tempoReadings.min()! - 1) < 0.01
+    }
     /// Seconds of audio ahead of the capture head that the grid extends to.
     public var ahead = 3.0
 
     private var pendingShift = 0.0        // phase nudge still to spread over coming beats
+    private var shiftPerBeat = 0.002      // how much of it each beat may take (2 ms: inaudible)
     private var stateSince = 0.0
     private var driftStrikes = 0
     private var changeStrikes = 0
@@ -278,13 +289,23 @@ public final class SongGridLock {
     public init() {}
 
     public var bpm: Double? { state == .listening || period <= 0 ? nil : 60 / period }
+
+    /// Index of the grid beat nearest to `t` (grid indices never change once a beat exists).
+    public func nearestGridIndex(_ t: Double) -> Int? { nearestIndex(t) }
+
+    /// The click runs at the tempo known before listening (or a half / double of it).
+    private var priorConfirmed: Bool {
+        guard let pb = priorBPM, period > 0 else { return false }
+        return Self.octaveVariants(pb).prefix(3).contains { abs($0 / (60 / period) - 1) < 0.02 }
+    }
     /// Something looks off (possible drift or tempo change): analyse more often than usual.
     public var wantsFrequentAnalysis: Bool { changeStrikes > 0 || driftStrikes > 0 }
 
     public func reset() {
         state = .listening; period = 0; grid = []; frozenCount = 0; relocks = 0; endTime = nil
-        fromCache = false; verified = false; lastEstimate = nil; pendingShift = 0; driftStrikes = 0
+        fromCache = false; verified = false; lastEstimate = nil; pendingShift = 0; shiftPerBeat = 0.002; driftStrikes = 0
         changeStrikes = 0; cacheChecked = false; trackFrom = -.infinity
+        tempoReadings = []; analysisTempo = nil; analysisTempoStable = false
         revision += 1
     }
 
@@ -355,7 +376,8 @@ public final class SongGridLock {
         while true {
             var step = period
             if pendingShift != 0 {
-                let s = max(-0.002, min(0.002, pendingShift))   // ≤ 2 ms per beat: inaudible
+                let s = max(-shiftPerBeat, min(shiftPerBeat, pendingShift))   // 2 ms per beat: inaudible
+                if abs(pendingShift) <= shiftPerBeat { shiftPerBeat = 0.002 }
                 step += s
                 pendingShift -= s
                 if abs(pendingShift) < 1e-6 { pendingShift = 0 }
@@ -398,14 +420,27 @@ public final class SongGridLock {
         let next = last + p
         let d = Self.offset(of: origin, period: p, from: next)
         pendingShift = max(-0.04, min(0.04, d))
+        shiftPerBeat = 0.002
         retail(head: head)
         if frozenCount == grid.count { extend(head: head) }
     }
 
-    /// After a re-lock only the beats from the new grid on are tracked.
+    /// Re-lock to a new tempo/phase without breaking the count: the next beat comes one new
+    /// period after the last frozen one and the phase difference is taken up over about four beats
+    /// (a real tempo change, so a quick move is wanted, but never an extra or a missing beat).
     private func relockRebuild(period p: Double, origin: Double, head: Double) {
-        rebuild(period: p, origin: origin)
-        trackFrom = (grid.last ?? head) - 0.25 * p
+        if frozenCount > 0, let last = grid.prefix(frozenCount).last {
+            period = p
+            grid.removeSubrange(frozenCount...)
+            let d = Self.offset(of: origin, period: p, from: last + p)
+            pendingShift = d
+            shiftPerBeat = max(0.002, abs(d) / 4)
+            revision += 1
+            extend(head: head)
+        } else {
+            rebuild(period: p, origin: origin)
+        }
+        trackFrom = (grid.first(where: { $0 > head - 1 }) ?? (grid.last ?? head)) - 0.25 * p
     }
 
     private static func octaveVariants(_ bpm: Double) -> [Double] { [bpm, bpm * 2, bpm / 2, bpm * 1.5, bpm / 1.5] }
@@ -441,7 +476,13 @@ public final class SongGridLock {
         // 8 beats, or after 6 when they are very regular (a studio tempo), so the click starts sooner
         let quick = est == nil ? ConstantGridAnalyzer.estimate(b, minRegionBeats: 6) : nil
         let normalOK = est.map { e in e.regionBeats >= 8 && e.span >= 3.5 && e.rms <= 0.035 && e.periodSE * (4 / e.period) < 0.012 } ?? false
-        let quickOK = quick.map { e in e.regionBeats >= 6 && e.span >= 2.4 && e.rms <= 0.015 && e.periodSE * (4 / e.period) < 0.012 } ?? false
+        var quickOK = quick.map { e in e.regionBeats >= 6 && e.span >= 2.4 && e.rms <= 0.015 && e.periodSE * (4 / e.period) < 0.012 } ?? false
+        // the song's tempo has read the same over the last three analyses (1.5 s): six beats that
+        // fit it reasonably are enough to start
+        if !quickOK && !normalOK, analysisTempoStable, let e = est ?? quick, let a = analysisTempo,
+           abs(60 / e.period / a - 1) < 0.01, e.regionBeats >= 6, e.span >= 2.4, e.rms <= 0.03, e.periodSE * (4 / e.period) < 0.02 {
+            quickOK = true
+        }
         if let e = normalOK ? est : (quickOK ? quick : nil) {
             gridStart = e.regionStart - 0.5 * e.period
             state = .provisional
@@ -607,10 +648,16 @@ public final class SongGridLock {
         var fit = 0
         for t in close { if let g = nearest(t), abs(t - g) < 0.12 * period { fit += 1 } }
         if close.count >= 10 && Double(fit) < 0.45 * Double(close.count) { changeStrikes += 1 } else { changeStrikes = 0 }
-        if changeStrikes >= 3, let e = ConstantGridAnalyzer.estimate(b.filter { $0 > head - 6 }, minRegionBeats: 8) {
+        // a breakdown, a fill or a half-time bridge often stops fitting for a few seconds: only a
+        // sustained change (4 s, or 8 s when the tempo was known in advance) to a tempo that the
+        // newest beats fit well re-locks
+        let needed = priorConfirmed ? 16 : 8
+        if changeStrikes >= needed, let e = ConstantGridAnalyzer.estimate(b.filter { $0 > head - 8 }, minRegionBeats: 12),
+           e.constant, e.rms <= 0.03 {
             let ratio = e.period / period
             let octave = Self.octaveVariants(1).contains { abs(ratio / $0 - 1) < 0.04 }
-            if !octave && abs(ratio - 1) > 0.04 {
+            let newFit = close.filter { t in abs(Self.offset(of: t, period: e.period, from: e.origin)) < 0.12 * e.period }.count
+            if !octave && abs(ratio - 1) > 0.04 && Double(newFit) >= 0.75 * Double(close.count) {
                 relocks += 1
                 changeStrikes = 0
                 driftStrikes = 0
@@ -699,5 +746,67 @@ enum GridMath {
             }
         }
         return inv
+    }
+}
+
+/// Tempos you set for a song yourself, and the online databases' answers (cached for 30 days,
+/// "not found" included, so a song isn't looked up again every time it plays).
+public final class SongTempoStore: @unchecked Sendable {
+    public struct Online: Codable, Equatable, Sendable {
+        public var bpm: Double?
+        public var sources: [String]
+        public var confirmed: Bool
+        public var at: Date
+        public init(bpm: Double?, sources: [String], confirmed: Bool, at: Date = Date()) {
+            self.bpm = bpm; self.sources = sources; self.confirmed = confirmed; self.at = at
+        }
+    }
+    private struct File: Codable { var overrides: [String: Double] = [:]; var online: [String: Online] = [:] }
+    private let url: URL
+    private let lock = NSLock()
+    private var data = File()
+    public static let onlineLifetime: TimeInterval = 30 * 24 * 3600
+
+    public init(directory: URL) {
+        url = directory.appendingPathComponent("tempo-extra.json")
+        if let d = try? Data(contentsOf: url), let f = try? JSONDecoder().decode(File.self, from: d) { data = f }
+    }
+
+    public func override(_ key: String) -> Double? { lock.lock(); defer { lock.unlock() }; return data.overrides[key] }
+    public func setOverride(_ key: String, _ bpm: Double?) {
+        lock.lock()
+        if let b = bpm, b >= 30, b <= 300 { data.overrides[key] = b } else { data.overrides[key] = nil }
+        let snap = data
+        lock.unlock()
+        save(snap)
+    }
+    public var overrideCount: Int { lock.lock(); defer { lock.unlock() }; return data.overrides.count }
+
+    public func online(_ key: String, now: Date = Date()) -> Online? {
+        lock.lock(); defer { lock.unlock() }
+        // "not found" may have been a network problem: ask again after two days
+        guard let o = data.online[key], now.timeIntervalSince(o.at) < (o.bpm == nil ? 2 * 24 * 3600 : Self.onlineLifetime) else { return nil }
+        return o
+    }
+    public func setOnline(_ key: String, _ o: Online) {
+        lock.lock()
+        data.online[key] = o
+        if data.online.count > 5000 {   // keep the file small: drop the oldest answers
+            let old = data.online.sorted { $0.value.at < $1.value.at }.prefix(data.online.count - 4000).map(\.key)
+            for k in old { data.online[k] = nil }
+        }
+        let snap = data
+        lock.unlock()
+        save(snap)
+    }
+
+    public func removeAll() {
+        lock.lock(); data = File(); lock.unlock()
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func save(_ f: File) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let d = try? JSONEncoder().encode(f) { try? d.write(to: url, options: .atomic) }
     }
 }

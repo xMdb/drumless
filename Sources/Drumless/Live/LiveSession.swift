@@ -19,6 +19,8 @@ struct LiveStatus: Equatable {
     var fromCache = false
     /// A verified grid, ready to be saved for next time.
     var verified: CachedTempo? = nil
+    /// The click plays, but beat "1" hasn't been decided yet (no accents until it is).
+    var accentsPending = false
     /// Average network inference time per window (seconds).
     var inferenceSeconds: Double = 0
     /// The song's end is known (seconds of stream time) …
@@ -47,6 +49,7 @@ final class LiveSession {
     private var settings = MetronomeSettings()
     private let settingsVersion = AtomicInt64(0)
     private var prior: TempoPrior?
+    private var priorConfident = false
     private let priorVersion = AtomicInt64(0)
     private let strength = AtomicDouble(1)
     private let finished = DispatchSemaphore(value: 0)
@@ -62,6 +65,8 @@ final class LiveSession {
     var fromSongStart = true
     /// Bumped for every pipeline run: statuses and schedules of an earlier run are dropped.
     private let runID = AtomicInt64(0)
+    /// "Beat 1 here" requests (handled on the worker, which owns the tracker).
+    private let downbeatRequests = AtomicInt64(0)
 
     init(engine: PlaybackEngine, model: DrumMaskPredictor, source: CaptureSource, layout: LiveEngine.Layout = .lowLatency,
          inferenceSeconds: Double = 0.05) {
@@ -140,23 +145,26 @@ final class LiveSession {
         settingsVersion.add(1)
     }
 
-    /// Tempo known before listening (cached grid or Deezer BPM). Any thread.
-    func setTempoPrior(_ p: TempoPrior?) {
-        settingsLock.lock(); prior = p; settingsLock.unlock()
+    /// Tempo known before listening (saved grid, your tempo, library tag or online). Any thread.
+    func setTempoPrior(_ p: TempoPrior?, confident: Bool = false) {
+        settingsLock.lock(); prior = p; priorConfident = confident; settingsLock.unlock()
         priorVersion.add(1)
     }
 
     /// Drum removal strength (drumless gain = (1 − mask)^strength). Any thread.
     func setStrength(_ s: Double) { strength.store(s) }
 
+    /// Make the click beat being heard right now beat "1" (any thread).
+    func setDownbeatHere() { downbeatRequests.add(1) }
+
     private func currentSettings() -> MetronomeSettings {
         settingsLock.lock(); defer { settingsLock.unlock() }
         return settings
     }
 
-    private func currentPrior() -> TempoPrior? {
+    private func currentPrior() -> (TempoPrior?, Bool) {
         settingsLock.lock(); defer { settingsLock.unlock() }
-        return prior
+        return (prior, priorConfident)
     }
 
     private func stopWorker() {
@@ -189,6 +197,7 @@ final class LiveSession {
         let shared = engine.shared
         let strengthValue = strength
         let priorVer = priorVersion
+        let downbeatReq = downbeatRequests
         let fromStart = fromSongStart
         runID.add(1)
         let run = runID.load()
@@ -214,7 +223,7 @@ final class LiveSession {
             guard let self = self else { return (MetronomeSettings(), 0) }
             return (self.currentSettings(), self.settingsVersion.load())
         }
-        let priorSource = { [weak self] () -> TempoPrior? in self?.currentPrior() }
+        let priorSource = { [weak self] () -> (TempoPrior?, Bool) in self?.currentPrior() ?? (nil, false) }
         let th = Thread {
             let sep = LiveEngine(predictor: model, inputRate: inputRate, layout: layout)
             let tracker = LiveBeatTracker()
@@ -231,6 +240,7 @@ final class LiveSession {
             var lastSettings: Int64 = -1
             var lastPrior: Int64 = -1
             var lastStrength = -1.0
+            var lastDownbeatReq = downbeatReq.load()
             var levelAcc = 0.0, levelCount = 0
             var level = 0.0
             var lastStatus = Date.distantPast
@@ -238,7 +248,7 @@ final class LiveSession {
             var endSample: Int? = nil       // stream end once the song has finished
             while stop.load() == 0 {
                 let pv = priorVer.load()
-                if pv != lastPrior { lastPrior = pv; tracker.setPrior(priorSource()) }
+                if pv != lastPrior { lastPrior = pv; let (p, c) = priorSource(); tracker.setPrior(p, confident: c) }
                 let st = strengthValue.load()
                 if st != lastStrength { lastStrength = st; sep.setStrength(Float(st)) }
                 let requestedEnd = endRequest.load()
@@ -274,6 +284,13 @@ final class LiveSession {
                 // click grid: advanced every ~0.25 s of audio, or when the settings change
                 let (s, sv) = settingsSource()
                 tracker.playbackSeconds = Double(shared.livePosition.load()) / Spec.sampleRate
+                tracker.beatsPerBar = s.beatsPerBar
+                let dr = downbeatReq.load()
+                if dr != lastDownbeatReq {
+                    lastDownbeatReq = dr
+                    // what is heard now left the renderer a moment ago; aim at the beat being heard
+                    tracker.setDownbeat(near: tracker.playbackSeconds - 0.03)
+                }
                 if tracker.frames - lastTrackerFrames >= Int(Spec.frameRate / 4) {
                     lastTrackerFrames = tracker.frames
                     tracker.update(follow: s.mode == .followSong)
@@ -291,7 +308,8 @@ final class LiveSession {
                     status.locked = tracker.isLocked
                     status.final = tracker.isFinal
                     status.fromCache = tracker.lock.fromCache
-                    status.verified = tracker.verifiedTempo
+                    status.verified = tracker.verifiedTempo(shift: s.downbeatShift)
+                    status.accentsPending = tracker.isLocked && !tracker.downbeatDecided
                     status.bpm = tracker.bpm.map { b in
                         if s.mode == .steady, let m = s.manualBPM { return m }
                         return b * s.tempoMultiplier
