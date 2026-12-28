@@ -66,18 +66,45 @@ extension AppModel {
             if !isPlaying { play() }
         case .live:
             if liveFinished || live == nil { replayLive(); return }
-            if let pid = livePersistentID { MusicAppBridge.shared.send { try $0.play(persistentID: pid) } } else { MusicAppBridge.shared.send { try $0.restartCurrent() } }
-            liveOffset = 0
+            // a song that was finishing (Music moved on) plays from its start again instead
             liveFinishing = false
             pendingNextTrack = nil
-            lastMusicPosition = 0
-            lastMusicPoll = Date()
-            applyLivePrior(fromSongStart: true)    // picks up a tempo saved during the last play
-            live?.restartPipeline(fromSongStart: true)
-            live?.setPaused(false)
-            liveStarted = Date()
-            isPlaying = true
+            jumpLive(to: 0, play: true)
         default: break
+        }
+    }
+
+    /// Moves Music and the live stream to `target` together. Drumless stops playing the old
+    /// place at once, waits until Music has jumped and audio from the new place reaches the tap,
+    /// and only then starts a fresh stream, so nothing of the old place is heard or analysed
+    /// (a restart's first sound must be the song's start, or the saved beat 1 and the callouts
+    /// would land in the wrong place). Only the newest of several quick jumps restarts.
+    func jumpLive(to target: Double, play: Bool) {
+        guard let s = live else { return }
+        liveJumps += 1
+        let id = liveJumps
+        let fromStart = target < 0.05
+        position = target
+        liveOffset = target
+        lastMusicPosition = target
+        lastMusicPoll = Date()
+        liveStarted = Date()
+        isPlaying = play
+        liveJumpPending = true
+        s.setPaused(true)
+        Task { [weak self] in
+            _ = try? await MusicAppBridge.shared.perform { b in
+                try b.setPosition(target)
+                if play { try b.resume() }
+            }
+            // what Music plays from the new place reaches the tap a moment later
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            guard let self = self, id == self.liveJumps, self.mode == .live, let s = self.live else { return }
+            self.applyLivePrior(fromSongStart: fromStart)   // picks up a tempo saved during the last play
+            s.restartPipeline(fromSongStart: fromStart)
+            s.setPaused(!self.isPlaying)
+            self.liveStarted = Date()
+            self.liveJumpPending = false
         }
     }
 
@@ -94,18 +121,28 @@ extension AppModel {
         case .live:
             if liveFinished || live == nil { replayLive(from: target); return }
             if liveFinishing { return }   // the song is over in Music; let it finish
-            MusicAppBridge.shared.send { try $0.setPosition(target) }
-            liveOffset = target
-            lastMusicPosition = target
-            lastMusicPoll = Date()
-            applyLivePrior(fromSongStart: target < 0.05)
-            live?.restartPipeline(fromSongStart: target < 0.05)
-            liveStarted = Date()
+            jumpLive(to: target, play: isPlaying)
         default: break
         }
     }
 
+    /// Music is already at `target`: restart the stream from there.
+    func followMusicJump(to target: Double) {
+        guard let s = live else { return }
+        liveJumps += 1
+        position = target
+        liveOffset = target
+        lastMusicPosition = target
+        lastMusicPoll = Date()
+        applyLivePrior(fromSongStart: false)
+        s.restartPipeline(fromSongStart: false)
+        s.setPaused(!isPlaying)
+        liveStarted = Date()
+    }
+
     func skip(_ seconds: Double) { seek(to: position + seconds) }
+    func skipBack() { skip(-Double(skipBackSeconds)) }
+    func skipForward() { skip(Double(skipForwardSeconds)) }
 
     func stopEverything() {
         flushPractice()
@@ -127,8 +164,13 @@ extension AppModel {
         liveBars = []
         liveSongStart = nil
         liveCountInClicks = .empty
+        queue = nil
+        queueEntries = [:]
+        liveJumps += 1   // a jump still waiting for Music doesn't restart anything
+        liveJumpPending = false
         structureNote = nil
         engine.setCues(.empty)
+        cueSchedule = .empty
         isPlaying = false
         position = 0
         duration = 0
@@ -182,7 +224,7 @@ extension AppModel {
     }
 
     func tick() {
-        defer { updateBeatLight(); notePractice(); updateTempoPart() }
+        defer { updateBeatLight(); notePractice(); updateTempoPart(); updateNextCallout() }
         switch mode {
         case .offline:
             if isPlaying {
@@ -192,6 +234,7 @@ extension AppModel {
                     isPlaying = false
                     position = duration
                     engine.shared.ended.store(0)
+                    _ = playNextAfterSongEnded()
                 }
             }
         case .live:
@@ -226,7 +269,7 @@ extension AppModel {
     }
 
     func handleLivePoll(_ r: MusicPoll, sentAt: Date) {
-        guard mode == .live, live != nil, !liveFinishing, !liveFinished else { return }
+        guard mode == .live, live != nil, !liveFinishing, !liveFinished, !liveSkipping else { return }
         let now = Date()
         let est = lastMusicPosition + (isPlaying ? now.timeIntervalSince(lastMusicPoll) : 0)
         let nearEnd = lastMusicDuration > 0 && est >= lastMusicDuration - 2.5
@@ -244,6 +287,13 @@ extension AppModel {
         }
         if let known = livePersistentID, !np.persistentID.isEmpty, np.persistentID != known {
             finishLiveSong(next: np)   // Music moved on: finish this song first
+            return
+        }
+        // Music jumped by itself (its own scrubber, or its repeat starting the song again):
+        // the stream follows from where Music is now
+        let expected = lastMusicPosition + (isPlaying ? sentAt.timeIntervalSince(lastMusicPoll) : 0)
+        if settled, isPlaying, np.state == "playing", sentAt > liveStarted, abs(np.position - expected) > 2.5 {
+            followMusicJump(to: np.position + now.timeIntervalSince(sentAt))
             return
         }
         lastMusicPosition = np.position

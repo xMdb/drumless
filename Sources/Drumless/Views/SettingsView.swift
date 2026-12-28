@@ -43,6 +43,13 @@ private struct PlaybackSettings: View {
                 Toggle("Play as soon as the drumless track is ready", isOn: $model.autoPlay)
                 Toggle("Count in before playback", isOn: $model.countIn)
                 Toggle("Snap loop points to beats", isOn: $model.snapLoopToBeats)
+                Stepper(value: $model.skipBackSeconds, in: 1...60) {
+                    Text("Back button jumps \(model.skipBackSeconds) s")
+                }
+                Stepper(value: $model.skipForwardSeconds, in: 1...60) {
+                    Text("Forward button jumps \(model.skipForwardSeconds) s")
+                }
+                Caption("The ← and → keys jump as far. With Shift they jump 1 s.")
             }
             Section("Intro and outro") {
                 Toggle("Pause the click and tempo locking during the intro and outro", isOn: $model.holdIntroOutro)

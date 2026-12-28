@@ -22,6 +22,8 @@ struct PreparedTrack: @unchecked Sendable {
 final class PlaybackClock: ObservableObject {
     @Published var position: Double = 0
     @Published var beatInBar = -1
+    /// "Chorus in 2 bars": the next callout, while callouts are on.
+    @Published var nextCallout: String?
 }
 
 final class ProgressReporter: @unchecked Sendable {

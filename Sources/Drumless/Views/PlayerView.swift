@@ -19,13 +19,13 @@ struct PlayerView: View {
             }
             if model.mode == .live {
                 VStack(spacing: 6) {
-                    SectionLane().frame(height: 18)
+                    HStack(spacing: 10) { SectionLane().frame(height: 18); CalloutsControl() }
                     LiveOverview().frame(height: 64)
                     LiveStripView().frame(height: 84)
                 }
             } else {
                 VStack(spacing: 6) {
-                    SectionLane().frame(height: 18)
+                    HStack(spacing: 10) { SectionLane().frame(height: 18); CalloutsControl() }
                     WaveformView().frame(height: 140)
                 }
             }
@@ -137,10 +137,16 @@ struct TransportView: View {
     var body: some View {
         HStack(spacing: 14) {
             PositionLabel(clock: model.clock)
-            Button { model.restart() } label: { Image(systemName: "backward.end.fill") }
-                .buttonStyle(.plain).font(.system(size: 18)).help("Restart (⌘R)")
-            Button { model.skip(-5) } label: { Image(systemName: "gobackward.5") }
-                .buttonStyle(.plain).font(.system(size: 18)).help("Back 5 s (←)")
+            Button { model.toggleShuffle() } label: { Image(systemName: "shuffle") }
+                .buttonStyle(.plain).font(.system(size: 15))
+                .foregroundStyle(model.shuffleShown ? Theme.accent : .secondary)
+                .help(model.shuffleShown ? "Shuffle is on" : "Shuffle is off")
+                .disabled(!model.usesMusicQueue && model.queue == nil)
+            Button { model.previousSong() } label: { Image(systemName: "backward.fill") }
+                .buttonStyle(.plain).font(.system(size: 18))
+                .help("Previous song, or the start of this one after its first seconds (⌘←)")
+            Button { model.skipBack() } label: { Image(systemName: Self.skipIcon("gobackward", model.skipBackSeconds)) }
+                .buttonStyle(.plain).font(.system(size: 18)).help("Back \(model.skipBackSeconds) s (←)")
             Button { model.togglePlay() } label: {
                 Image(systemName: model.isPlaying ? "pause.circle.fill" : "play.circle.fill")
                     .font(.system(size: 46))
@@ -148,9 +154,18 @@ struct TransportView: View {
             }
             .buttonStyle(.plain)
             .help("Play / Pause (Space)")
-            Button { model.skip(5) } label: { Image(systemName: "goforward.5") }
-                .buttonStyle(.plain).font(.system(size: 18)).help("Forward 5 s (→)")
-            Text(formatTime(model.duration)).font(.system(size: 13).monospacedDigit()).foregroundStyle(.secondary).frame(width: 46, alignment: .leading)
+            Button { model.skipForward() } label: { Image(systemName: Self.skipIcon("goforward", model.skipForwardSeconds)) }
+                .buttonStyle(.plain).font(.system(size: 18)).help("Forward \(model.skipForwardSeconds) s (→)")
+            Button { model.nextSong() } label: { Image(systemName: "forward.fill") }
+                .buttonStyle(.plain).font(.system(size: 18))
+                .help("Next song (⌘→)")
+                .disabled(!model.hasNextSong)
+            Button { model.cycleRepeat() } label: { Image(systemName: model.repeatShown == .one ? "repeat.1" : "repeat") }
+                .buttonStyle(.plain).font(.system(size: 15))
+                .foregroundStyle(model.repeatShown == .off ? .secondary : Theme.accent)
+                .help(model.repeatShown == .off ? "Repeat is off" : model.repeatShown == .all ? "Repeat all" : "Repeat this song")
+                .disabled(!model.usesMusicQueue && model.queue == nil)
+            DurationLabel(clock: model.clock, duration: model.duration, remaining: model.showRemaining) { model.showRemaining.toggle() }
             Spacer()
             Toggle(isOn: $model.countIn) { Label("Count-in", systemImage: "4.circle") }
                 .toggleStyle(.button)
@@ -161,6 +176,64 @@ struct TransportView: View {
                 .toggleStyle(.button)
                 .help("Metronome on/off (M)")
         }
+    }
+}
+
+/// Next to the section lane: callouts on or off (lit when on), and the next one coming.
+@MainActor
+struct CalloutsControl: View {
+    @EnvironmentObject var model: AppModel
+    private var idle: String {
+        guard model.cues.enabled else { return "Callouts off" }
+        return model.structure?.sections.isEmpty == false ? "No callouts ahead" : "Needs a song map"
+    }
+    var body: some View {
+        HStack(spacing: 6) {
+            Toggle(isOn: $model.cues.enabled) { Label("Callouts", systemImage: "text.bubble") }
+                .toggleStyle(.button)
+                .controlSize(.small)
+                .help("Spoken counts and section names, like a guide track (C). Settings › Click and cues has the voice and the options.")
+            NextCalloutLabel(clock: model.clock, idle: idle)
+                .frame(width: 150, alignment: .leading)
+        }
+    }
+}
+
+/// "Next: Chorus in 2 bars"; observes only the clock, so the player doesn't redraw with it.
+@MainActor
+struct NextCalloutLabel: View {
+    @ObservedObject var clock: PlaybackClock
+    let idle: String
+    var body: some View {
+        Text(clock.nextCallout.map { "Next: " + $0 } ?? idle)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(clock.nextCallout == nil ? Color.secondary : Theme.accent)
+            .lineLimit(1)
+    }
+}
+
+extension TransportView {
+    /// SF Symbols has numbered skip arrows for these steps; other steps use the plain arrow.
+    static func skipIcon(_ base: String, _ seconds: Int) -> String {
+        [5, 10, 15, 30, 45, 60].contains(seconds) ? "\(base).\(seconds)" : base
+    }
+}
+
+/// The song's length, or what is left of it ("-1:23"); click to switch, like Apple Music.
+@MainActor
+struct DurationLabel: View {
+    @ObservedObject var clock: PlaybackClock
+    let duration: Double
+    let remaining: Bool
+    let toggle: () -> Void
+    var body: some View {
+        Button(action: toggle) {
+            Text(remaining ? "-" + formatTime(max(0, duration - clock.position)) : formatTime(duration))
+                .font(.system(size: 13).monospacedDigit()).foregroundStyle(.secondary)
+                .frame(width: 46, alignment: .leading)
+        }
+        .buttonStyle(.plain)
+        .help(remaining ? "Time left. Click to show the song's length." : "The song's length. Click to show the time left.")
     }
 }
 

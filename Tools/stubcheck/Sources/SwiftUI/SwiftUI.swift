@@ -125,6 +125,7 @@ extension Button where L == Text {
 }
 public struct Label<T: View, I: View>: View { public var body: Never { fatalError() } }
 extension Label where T == Text, I == Image { public init(_ title: LocalizedStringKey, systemImage: String) {}; public init<S: StringProtocol>(_ title: S, systemImage: String) {} }
+public struct Stepper<L: View>: View { public init<V: Strideable>(value: Binding<V>, in range: ClosedRange<V>, @ViewBuilder label: () -> L) {}; public var body: Never { fatalError() } }
 public struct Toggle<L: View>: View { public init(isOn: Binding<Bool>, @ViewBuilder label: () -> L) {}; public var body: Never { fatalError() } }
 extension Toggle where L == Text { public init(_ t: LocalizedStringKey, isOn: Binding<Bool>) {}; public init<S: StringProtocol>(_ t: S, isOn: Binding<Bool>) {} }
 public struct Slider: View {
@@ -333,6 +334,6 @@ public extension ShapeStyle where Self == Color {
 public struct Window<C: View>: Scene { public init<S: StringProtocol>(_ t: S, id: String, @ViewBuilder content: () -> C) {}; public var body: Never { fatalError() } }
 public struct TabView<C: View>: View { public init(@ViewBuilder content: () -> C) {}; public var body: Never { fatalError() } }
 public extension View { func tabItem<V: View>(@ViewBuilder _ label: () -> V) -> some View { self } }
-public extension KeyEquivalent { static let rightArrow = KeyEquivalent(extendedGraphemeClusterLiteral: ">"), leftArrow = KeyEquivalent(extendedGraphemeClusterLiteral: "<") }
+public extension KeyEquivalent { static let rightArrow = KeyEquivalent(extendedGraphemeClusterLiteral: ">"), leftArrow = KeyEquivalent(extendedGraphemeClusterLiteral: "<"), upArrow = KeyEquivalent(extendedGraphemeClusterLiteral: "^"), downArrow = KeyEquivalent(extendedGraphemeClusterLiteral: "v") }
 public extension CommandGroupPlacement { static let windowArrangement = CommandGroupPlacement.newItem }
 public extension View { func contextMenu<M: View>(@ViewBuilder menuItems: () -> M) -> some View { self } }

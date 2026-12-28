@@ -169,10 +169,11 @@ final class FolderLibrary: ObservableObject {
         roots.first(where: { $0.id == rootID }).map { $0.url.appendingPathComponent(f.rel) }
     }
 
-    /// The files after `f` in its folder's order (for preparing the next songs ahead).
-    func next(after f: FolderFile, in rootID: String, count: Int = 1) -> [FolderFile] {
-        guard let r = roots.first(where: { $0.id == rootID }), let i = r.order[f.rel] else { return [] }
-        return Array(r.files[(i + 1)...].prefix(count))
+    /// The songs in the same folder as `f`, in the folder's order (the queue when you pick it).
+    func siblings(of f: FolderFile, in rootID: String) -> [FolderFile] {
+        guard let r = roots.first(where: { $0.id == rootID }) else { return [f] }
+        let s = r.files.filter { $0.dir == f.dir }
+        return s.isEmpty ? [f] : s
     }
 
     /// Search all folders (file and folder names), at most `limit` results. The result is

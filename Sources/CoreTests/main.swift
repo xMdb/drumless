@@ -869,6 +869,7 @@ if let input = readFloats(dir + "/input.f32"),
 runPlaybackTests()
 runFeatureTests()
 runCueTimingTests()
+runQueueTests()
 if ProcessInfo.processInfo.environment["DL_QUICK"] == nil { runStructureTests() }
 runLiveMapTests()
 runMultiTempoTests()

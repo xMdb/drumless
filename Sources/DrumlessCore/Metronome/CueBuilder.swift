@@ -164,3 +164,30 @@ extension ClickSchedule {
         dt == 0 ? self : ClickSchedule(times: times.map { $0 + dt }, levels: levels)
     }
 }
+
+extension CueBuilder {
+    /// The next section name or "tempo change" in `cues` from `now` on (one still being spoken
+    /// counts), and how many bar lines come before it is said (0: in this bar). `barLines` are
+    /// without the click offset, `cues` with it.
+    public static func nextCallout(in cues: ClickSchedule, timing: Timing, barLines: [Double], offset: Double,
+                                   now: Double) -> (word: CueWord, bars: Int)? {
+        var i = cues.firstIndex(atOrAfter: now - 1 - CueFitting.maxLead)
+        while i < cues.count {
+            defer { i += 1 }
+            guard let w = CueWord(rawValue: Int(cues.levels[i])), !isCount(w) else { continue }
+            let heard = cues.times[i] + timing.lead(w)
+            guard heard >= now - 0.5 else { continue }
+            let at = heard - offset
+            let bars = firstIndex(barLines, atOrAfter: at + 0.02) - firstIndex(barLines, atOrAfter: now + 0.02)
+            return (w, max(0, bars))
+        }
+        return nil
+    }
+
+    /// First index in a sorted array with a value >= t.
+    static func firstIndex(_ a: [Double], atOrAfter t: Double) -> Int {
+        var lo = 0, hi = a.count
+        while lo < hi { let m = (lo + hi) / 2; if a[m] < t { lo = m + 1 } else { hi = m } }
+        return lo
+    }
+}

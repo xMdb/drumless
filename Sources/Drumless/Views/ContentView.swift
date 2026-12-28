@@ -65,8 +65,8 @@ enum KeyShortcuts {
         if mods.contains(.command) || mods.contains(.control) || mods.contains(.option) { return false }
         switch event.keyCode {
         case 49: model.togglePlay(); return true                                 // space
-        case 123: model.skip(mods.contains(.shift) ? -1 : -5); return true       // left arrow
-        case 124: model.skip(mods.contains(.shift) ? 1 : 5); return true         // right arrow
+        case 123: model.skip(mods.contains(.shift) ? -1 : -Double(model.skipBackSeconds)); return true    // left arrow
+        case 124: model.skip(mods.contains(.shift) ? 1 : Double(model.skipForwardSeconds)); return true   // right arrow
         default: break
         }
         let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
@@ -78,6 +78,7 @@ enum KeyShortcuts {
         case "]": model.setLoopB(); return true
         case "m": model.clickEnabled.toggle(); return true
         case "d": model.drumVolume = model.drumVolume > 0.01 ? 0 : 1; return true
+        case "c": model.cues.enabled.toggle(); return true
         default: return false
         }
     }

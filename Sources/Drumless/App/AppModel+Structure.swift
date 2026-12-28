@@ -276,6 +276,28 @@ extension AppModel {
         }
     }
 
+    /// Hands the cues to the engine for the mode playing, and keeps them for the next-callout label.
+    private func setCues(_ c: ClickSchedule) {
+        cueSchedule = c
+        if mode == .live { engine.setLiveCues(c) } else { engine.setCues(c) }
+        updateNextCallout()
+    }
+
+    /// The next section name (or "tempo change") the voice will say, for the label by the
+    /// section lane. Called by the UI tick; publishes only when it changes.
+    func updateNextCallout() {
+        var text: String? = nil
+        if cues.enabled, mode == .offline || mode == .live {
+            let live = mode == .live
+            let now = live ? Double(engine.livePositionFrames) / Spec.sampleRate : position
+            if let n = CueBuilder.nextCallout(in: cueSchedule, timing: cueTiming, barLines: live ? liveBars : barMarks,
+                                              offset: metronome.offsetMs / 1000, now: now) {
+                text = n.word.text + (n.bars <= 0 ? " now" : n.bars == 1 ? " in 1 bar" : " in \(n.bars) bars")
+            }
+        }
+        if clock.nextCallout != text { clock.nextCallout = text }
+    }
+
     /// The fitted words' timings.
     private var cueTiming: CueBuilder.Timing { cueVoice.timing }
 
@@ -283,13 +305,13 @@ extension AppModel {
     /// beats and bar lines, so every number said is the beat the click plays.
     private func rebuildFileCues() {
         fitCueVoice(to: schedule)
-        guard cues.enabled, let s = structure, !schedule.times.isEmpty else { engine.setCues(.empty); return }
+        guard cues.enabled, let s = structure, !schedule.times.isEmpty else { setCues(.empty); return }
         let off = metronome.offsetMs / 1000
         let grid = BeatGrid.counted(click: schedule, barLines: barMarks, offset: off, beatsPerBar: metronome.beatsPerBar)
         let loop: Range<Double>? = loopEnabled ? (loopA ?? 0)..<(loopB ?? 0) : nil
         let c = CueBuilder.cues(grid: grid, sections: s.sections, tempo: s.tempo, settings: cues, timing: cueTiming,
                                 hold: holdRanges, loop: loop.flatMap { $0.isEmpty ? nil : $0 })
-        engine.setCues(c.shifted(by: off))   // with the click offset, like the click
+        setCues(c.shifted(by: off))   // with the click offset, like the click
     }
 
     /// Spoken cues for the live song (stream time): the count-in's count, then the saved
@@ -297,10 +319,10 @@ extension AppModel {
     private func rebuildLiveCues() {
         let sched = liveSchedule
         fitCueVoice(to: sched)
-        guard cues.enabled else { engine.setLiveCues(.empty); return }
+        guard cues.enabled else { setCues(.empty); return }
         let counted = CueBuilder.countIn(liveCountInClicks, settings: cues, timing: cueTiming)
         guard let s = structure, live?.fromSongStart == true, let st = liveSongStart, !liveBars.isEmpty else {
-            engine.setLiveCues(counted); return
+            setCues(counted); return
         }
         let off = metronome.offsetMs / 1000
         // the song's beats: the count-in's clicks come before them
@@ -311,7 +333,7 @@ extension AppModel {
         let tempo = s.tempo.map { var x = $0; x.start = toStream(x.start); x.barLine = toStream(x.barLine); return x }
         let hold = holdRanges.map { toStream($0.lowerBound)..<toStream($0.upperBound) }
         let c = CueBuilder.cues(grid: grid, sections: secs, tempo: tempo, settings: cues, timing: cueTiming, hold: hold)
-        engine.setLiveCues(CueBuilder.merged(counted, c.shifted(by: off), timing: cueTiming))
+        setCues(CueBuilder.merged(counted, c.shifted(by: off), timing: cueTiming))
     }
 
     /// Fits the spoken words to the click's tempo (the faster parts of it), so every count is

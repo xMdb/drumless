@@ -24,8 +24,18 @@ struct DrumlessApp: App {
             CommandMenu("Playback") {
                 Button("Play / Pause  (Space)") { model.togglePlay() }
                 Button("Restart") { model.restart() }.keyboardShortcut("r")
-                Button("Back 5 s  (←)") { model.skip(-5) }
-                Button("Forward 5 s  (→)") { model.skip(5) }
+                Button("Next Song") { model.nextSong() }.keyboardShortcut(.rightArrow, modifiers: .command)
+                    .disabled(!model.hasNextSong)
+                Button("Previous Song") { model.previousSong() }.keyboardShortcut(.leftArrow, modifiers: .command)
+                Button("Back \(model.skipBackSeconds) s  (←)") { model.skipBack() }
+                Button("Forward \(model.skipForwardSeconds) s  (→)") { model.skipForward() }
+                Divider()
+                Button(model.shuffleShown ? "Turn Shuffle Off" : "Turn Shuffle On") { model.toggleShuffle() }
+                    .disabled(!model.usesMusicQueue && model.queue == nil)
+                Button(model.repeatShown == .off ? "Repeat All" : model.repeatShown == .all ? "Repeat This Song" : "Turn Repeat Off") { model.cycleRepeat() }
+                    .disabled(!model.usesMusicQueue && model.queue == nil)
+                Button("Increase Volume") { model.musicVolume = min(1.5, model.musicVolume + 0.1) }.keyboardShortcut(.upArrow, modifiers: .command)
+                Button("Decrease Volume") { model.musicVolume = max(0, model.musicVolume - 0.1) }.keyboardShortcut(.downArrow, modifiers: .command)
                 Divider()
                 Button("Set Loop Start  ([)") { model.setLoopA() }
                 Button("Set Loop End  (])") { model.setLoopB() }
@@ -35,6 +45,7 @@ struct DrumlessApp: App {
                 Button("Tap Tempo  (T)") { model.tapTempo() }
                 Button("Click On/Off  (M)") { model.clickEnabled.toggle() }
                 Button("Drums On/Off  (D)") { model.drumVolume = model.drumVolume > 0.01 ? 0 : 1 }
+                Button(model.cues.enabled ? "Turn Callouts Off  (C)" : "Turn Callouts On  (C)") { model.cues.enabled.toggle() }
                 Divider()
                 Button("Skip Intro") { model.skipIntro() }.keyboardShortcut("i", modifiers: [.command, .option])
                     .disabled(model.structure?.introEnd == nil)

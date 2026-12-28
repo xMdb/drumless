@@ -42,6 +42,10 @@ extension AppModel {
         switch a {
         case .playPause: togglePlay()
         case .restart: restart()
+        case .previousSong: previousSong()
+        case .nextSong: nextSong()
+        case .skipBack: skip(-Double(skipBackSeconds))
+        case .skipForward: skip(Double(skipForwardSeconds))
         case .tapTempo: tapTempo(at: t)
         case .clickOnOff: clickEnabled.toggle()
         case .drumsOnOff: drumVolume = drumVolume > 0.01 ? 0 : 1

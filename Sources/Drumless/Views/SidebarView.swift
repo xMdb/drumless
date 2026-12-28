@@ -109,8 +109,10 @@ struct LibraryList: View {
                 }
                 .listStyle(.sidebar)
                 .onChange(of: model.librarySelection) { _, newValue in
+                    // Next and Previous move the selection too: that song is already starting
+                    if let id = newValue, id == model.queueSelection { model.queueSelection = nil; return }
                     guard let id = newValue, let t = model.library.first(where: { $0.id == id }) else { return }
-                    model.select(t)
+                    model.playFromLibrary(t, list: items)
                 }
             }
         }
@@ -281,7 +283,7 @@ struct FolderFileRow: View {
             Text((file.name as NSString).pathExtension.uppercased()).font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary)
         }
         .contentShape(Rectangle())
-        .onTapGesture { model.playFolderFile(file, root: root) }
+        .onTapGesture { model.playFromFolder(file, root: root) }
     }
 }
 

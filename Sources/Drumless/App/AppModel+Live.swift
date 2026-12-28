@@ -59,6 +59,7 @@ extension AppModel {
                 self.liveStarted = Date()
                 self.mode = .live
                 self.isPlaying = true
+                if self.queue == nil { self.refreshMusicShuffleAndRepeat() }   // the buttons show Music's own
                 var np: NowPlaying? = nil
                 if case .track(let t) = await bridge.poll() { np = t }
                 self.duration = np?.duration ?? 0
@@ -301,8 +302,10 @@ extension AppModel {
         if st != liveStatus { liveStatus = st }
         noteLiveLevel(st.inputLevel)
         saveVerifiedTempo(st)
-        let p = max(0, liveOffset + st.playedSeconds)
-        position = duration > 0 ? min(p, duration) : p
+        if !liveJumpPending {
+            let p = max(0, liveOffset + st.playedSeconds)
+            position = duration > 0 ? min(p, duration) : p
+        }
         if st.ended && liveFinishing {
             liveSongDidEnd()
             return
@@ -358,31 +361,32 @@ extension AppModel {
         liveFinishing = false
         if let next = pendingNextTrack {
             // carry on with the song Music moved to, from its start
-            pendingNextTrack = nil
-            livePersistentID = next.persistentID
-            title = next.title
-            artist = next.artist
-            duration = next.duration
-            refreshArtwork()
-            lastMusicDuration = next.duration
-            lastMusicPosition = 0
-            lastMusicPoll = Date()
-            MusicAppBridge.shared.send { try $0.restartCurrent() }
-            liveOffset = 0
-            prepareLiveTempo(persistentID: next.persistentID, title: next.title, artist: next.artist, duration: next.duration,
-                             bpmTag: libraryBPM(next.persistentID))
-            applyLivePrior(fromSongStart: true)
-            live?.restartPipeline(fromSongStart: true)
-            live?.setPaused(false)
-            liveStarted = Date()
-            isPlaying = true
-        } else {
-            // done: release the capture (Music is no longer muted) and wait for Play / Restart
-            stopLiveSession()
-            liveFinished = true
-            isPlaying = false
-            position = duration
+            switchLive(to: next)
+            return
         }
+        // a song picked in Drumless: the queue says what follows (or repeat plays it again)
+        if playNextAfterSongEnded() { return }
+        // done: release the capture (Music is no longer muted) and wait for Play / Restart
+        stopLiveSession()
+        liveFinished = true
+        isPlaying = false
+        position = duration
+    }
+
+    /// Carries on with another song Music is playing (it moved on, or Next or Previous was
+    /// pressed), from its start.
+    func switchLive(to next: NowPlaying) {
+        liveFinishing = false
+        pendingNextTrack = nil
+        livePersistentID = next.persistentID
+        title = next.title
+        artist = next.artist
+        duration = next.duration
+        refreshArtwork()
+        lastMusicDuration = next.duration
+        prepareLiveTempo(persistentID: next.persistentID, title: next.title, artist: next.artist, duration: next.duration,
+                         bpmTag: libraryBPM(next.persistentID))
+        jumpLive(to: 0, play: true)
     }
 }
 

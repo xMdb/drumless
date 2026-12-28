@@ -76,6 +76,17 @@ final class AppModel: ObservableObject {
     @Published var speed: Double = 1 { didSet { if mode != .live { engine.setRate(speed) } } }
     @Published var countIn = true { didSet { save("countIn", countIn); live?.countInWanted = countIn } }
     @Published var autoPlay = true { didSet { save("autoPlay", autoPlay) } }
+    /// Seconds the Back and Forward buttons (and the arrow keys) jump.
+    @Published var skipBackSeconds = 5 { didSet { save("skipBackSeconds", skipBackSeconds) } }
+    @Published var skipForwardSeconds = 5 { didSet { save("skipForwardSeconds", skipForwardSeconds) } }
+    /// The time on the right shows what is left of the song ("-1:23") instead of its length.
+    @Published var showRemaining = false { didSet { save("showRemaining", showRemaining) } }
+    /// Shuffle and repeat for songs picked in Drumless (the library list or a folder).
+    @Published var shuffleOn = false { didSet { save("shuffle", shuffleOn) } }
+    @Published var repeatMode = PlayQueue.Repeat.off { didSet { save("repeatMode", repeatMode.rawValue) } }
+    /// Music's own shuffle and repeat, shown while practising what Music plays.
+    @Published var musicShuffle = false
+    @Published var musicRepeat = PlayQueue.Repeat.off
     @Published var snapLoopToBeats = true { didSet { save("snapLoop", snapLoopToBeats) } }
     @Published var loopA: Double?
     @Published var loopB: Double?
@@ -150,6 +161,8 @@ final class AppModel: ObservableObject {
     var parkedLive: LiveSession?
     /// Bar lines of the live click (stream time), for the cues.
     var liveBars: [Double] = []
+    /// The cues playing now (file: song time; live: stream time), for the next-callout label.
+    var cueSchedule: ClickSchedule = .empty
     /// The live count-in's clicks (stream time, with the click offset), when this play has one.
     var liveCountInClicks: ClickSchedule = .empty
     /// Stream time of the live song's first sound, once heard.
@@ -200,6 +213,18 @@ final class AppModel: ObservableObject {
     let folders = FolderLibrary()
     /// The folder song being played (the next ones are prepared ahead).
     var folderContext: (root: String, file: FolderFile)?
+    /// The songs around the one playing, when it was picked in Drumless (nil: Music's own queue,
+    /// or a single file), and what each queue item is.
+    var queue: PlayQueue?
+    var queueEntries: [String: QueueEntry] = [:]
+    /// Counts live jumps (seek, restart): only the newest one restarts the stream.
+    var liveJumps = 0
+    /// A jump is waiting for Music: the old stream's position no longer counts.
+    var liveJumpPending = false
+    /// A Next or Previous through Music is in progress (polls don't treat it as a song change).
+    var liveSkipping = false
+    /// The library row Next or Previous selected (the list doesn't start it a second time).
+    var queueSelection: LibraryTrack.ID?
     var prefetchTask: Task<Void, Never>?
     var prefetchCancel = AtomicInt64(0)
     @Published var prefetching: String?
@@ -227,6 +252,11 @@ final class AppModel: ObservableObject {
         if d.object(forKey: "clickEnabled") != nil { clickEnabled = d.bool(forKey: "clickEnabled") }
         if d.object(forKey: "countIn") != nil { countIn = d.bool(forKey: "countIn") }
         if d.object(forKey: "autoPlay") != nil { autoPlay = d.bool(forKey: "autoPlay") }
+        if d.object(forKey: "skipBackSeconds") != nil { skipBackSeconds = min(60, max(1, d.integer(forKey: "skipBackSeconds"))) }
+        if d.object(forKey: "skipForwardSeconds") != nil { skipForwardSeconds = min(60, max(1, d.integer(forKey: "skipForwardSeconds"))) }
+        showRemaining = d.bool(forKey: "showRemaining")
+        shuffleOn = d.bool(forKey: "shuffle")
+        if let r = d.string(forKey: "repeatMode").flatMap(PlayQueue.Repeat.init(rawValue:)) { repeatMode = r }
         if d.object(forKey: "snapLoop") != nil { snapLoopToBeats = d.bool(forKey: "snapLoop") }
         computeUnitsSetting = d.integer(forKey: "computeUnits")
         if d.object(forKey: "liveCaptureAll") != nil { liveCaptureAll = d.bool(forKey: "liveCaptureAll") }

@@ -22,13 +22,19 @@ extension AppModel {
         return StemCache.isCached(key: StemCache.key(path: u.path, size: f.size, modified: f.modified))
     }
 
-    /// Prepare the next two songs of the folder in the background (low priority), so they open
+    /// Prepare the next two songs of the queue in the background (low priority), so they open
     /// at once. Stops as soon as you pick something else.
     func prefetchNext() {
         cancelPrefetch()
-        guard let ctx = folderContext, let model = model else { return }
-        let urls = folders.next(after: ctx.file, in: ctx.root, count: 2).compactMap { f -> URL? in
-            guard let u = folders.url(of: f, in: ctx.root), !isReady(f, root: ctx.root) else { return nil }
+        guard var q = queue, let model = model else { return }
+        var upcoming: [(root: String, file: FolderFile)] = []
+        for _ in 0..<2 {
+            guard let id = q.next(), case .folder(let root, let f)? = queueEntries[id],
+                  !upcoming.contains(where: { $0.root == root && $0.file == f }) else { break }
+            upcoming.append((root, f))
+        }
+        let urls = upcoming.compactMap { e -> URL? in
+            guard let u = folders.url(of: e.file, in: e.root), !isReady(e.file, root: e.root) else { return nil }
             return u
         }
         let store = structures

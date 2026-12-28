@@ -156,6 +156,22 @@ final class MusicAppBridge: @unchecked Sendable {
     }
     func pause() throws { try run("with timeout of 4 seconds\ntell application \"Music\" to pause\nend timeout") }
     func resume() throws { try run("with timeout of 4 seconds\ntell application \"Music\" to play\nend timeout") }
+    /// Music's own Next and Previous (they follow its playlist, shuffle and repeat).
+    func nextTrack() throws { try run("with timeout of 4 seconds\ntell application \"Music\" to next track\nend timeout") }
+    func previousTrack() throws { try run("with timeout of 4 seconds\ntell application \"Music\" to previous track\nend timeout") }
+
+    /// Music's shuffle and repeat settings ("off", "one" or "all").
+    func shuffleAndRepeat() throws -> (shuffle: Bool, repeatMode: String) {
+        let d = try run("tell application \"Music\" to return {shuffle enabled as string, song repeat as string}")
+        guard d.numberOfItems >= 2 else { return (false, "off") }
+        return ((d.atIndex(1)?.stringValue ?? "false") == "true", d.atIndex(2)?.stringValue ?? "off")
+    }
+    func setShuffle(_ on: Bool) throws { try run("tell application \"Music\" to set shuffle enabled to \(on ? "true" : "false")") }
+    /// `mode`: off, one or all (anything else is refused before it reaches a script).
+    func setRepeat(_ mode: String) throws {
+        guard ["off", "one", "all"].contains(mode) else { throw MusicScriptError.failed("Not a repeat mode") }
+        try run("tell application \"Music\" to set song repeat to \(mode)")
+    }
     func setPosition(_ seconds: Double) throws {
         try run("tell application \"Music\" to set player position to \(String(format: "%.3f", max(0, seconds)))")
     }

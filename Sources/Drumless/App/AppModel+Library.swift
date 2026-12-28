@@ -91,9 +91,10 @@ extension AppModel {
         librarySelection = nil
     }
 
+    /// A file opened on its own (Open File, drag and drop): a queue of one, so repeat works.
     func openFile(_ url: URL) {
         let item = LibraryTrack.fileTrack(url: url)
-        select(item)
+        playFromLibrary(item, list: [item])
     }
 
     func useNowPlaying() {
