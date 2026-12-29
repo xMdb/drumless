@@ -1,9 +1,9 @@
 # Drumless
 
-A macOS app for drummers. Pick a song from Apple Music or your own files. Drumless removes the drums, finds the tempo and sections, and plays a click locked to the song. Built and tested on my M2 Macbook Air.
+A macOS app for drummers. Pick a song from Apple Music or your own files. Drumless removes the drums, finds the tempo and sections, and plays a click locked to the song. ~~Built~~ and tested on my M2 Macbook Air. (lol i tested it i didnt make it)
 
 > [!NOTE]
-> I built Drumless with a lot of help from AI tools like Claude and Qwen 4. They let me move much faster, but I still go through some of the code before I ship it. The project's architecture, the technical decisions, and the trade-offs are things I still spend a lot of time thinking about. AI helps me write code faster, but it doesn't replace my understanding of how the project works.
+> this is my first and last vibe coded slop built with claude
 
 ## Build and run
 
